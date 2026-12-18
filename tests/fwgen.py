@@ -160,6 +160,29 @@ def basic_image(**kwargs) -> Tuple[Firmware, Table]:
     return fw, table
 
 
+def back_to_back_tables(count: int, irqs: int, sps: Optional[Sequence[int]] = None) -> Firmware:
+    """``count`` full tables (16 system entries and ``irqs`` interrupts) back to back, each entry a handler of its own
+    (except the reserved entries 7 to 10 and 13), all handlers after the last table on a PUSH {R4, LR}.
+
+    ``sps`` holds the initial stack pointer of each table (default:
+    0x20001000 for all of them).
+    """
+    size = 4 * (16 + irqs)
+    per_table = 10 + irqs
+    code = count * size
+    fw = Firmware(FLASH, code + 2 * count * per_table)
+    fw.put(code, bytes.fromhex("10b5") * count * per_table)
+    cursor = FLASH + code
+    for index in range(count):
+        entries = [sps[index] if sps is not None else 0x20001000] + [0] * (15 + irqs)
+        for slot in range(1, 16 + irqs):
+            if slot not in (7, 8, 9, 10, 13):
+                entries[slot] = cursor | 1
+                cursor += 2
+        fw.table(index * size, entries)
+    return fw
+
+
 def image_with_segments(fw: Firmware, segments: Sequence[Tuple[int, int, bool]] = ()) -> Image:
     """``fw`` as an image plus extra (start, end, file-backed) segments."""
     all_segments = [Segment(fw.base, fw.base + len(fw.data), True, True)]

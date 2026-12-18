@@ -2,28 +2,29 @@
 
 from __future__ import annotations
 
+import itertools
 import pathlib
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
 
 from .core import scs
-from .core.errors import AnalysisCancelled
+from .core.errors import POLL_INTERVAL, AnalysisCancelled
 from .core.bringup import MAX_BITBAND_REFS
 from .core.memmap import ALIAS_WINDOWS
 from .core.model import (DataNote, Decoded, Existing, Field, FunctionLabel, Image, MemoryPage, Plan, Region,
                          ScsBlock, Segment, SiteNote, StoreEvent, TableLayout)
 from .core.programming import MAX_EVENTS, bank_of
-from .core.report import METADATA_FORMAT, METADATA_VERSION, merge_comment, plain
+from .core.report import MAX_HANDLERS, METADATA_FORMAT, METADATA_VERSION, merge_comment, plain
 
 __all__ = [
     "ARCHITECTURES", "LOGGER_NAME", "MAX_IMAGE_BYTES", "MAX_SVD_BYTES", "METADATA_KEY", "Accesses", "ApplySummary",
     "apply_pass1", "apply_pass2", "collect_accesses", "collect_bitband_refs", "collect_store_events",
-    "existing_state", "image_from_view", "log", "previous_names", "read_svd", "show_message", "show_report",
-    "store_state", "stored_state", "ui_enabled", "view_problem", "wait_for_analysis",
+    "existing_state", "image_from_view", "keep_earlier_names", "log", "previous_names", "read_svd", "show_message",
+    "show_report", "store_state", "stored_state", "ui_enabled", "view_problem", "wait_for_analysis",
 ]
 
 LOGGER_NAME = "Cortex-M Bring-up"
@@ -35,9 +36,12 @@ BIG_ENDIAN_ARCHITECTURES = ("armv7eb", "thumb2eb")
 MAX_IMAGE_BYTES = 256 << 20
 MAX_SVD_BYTES = 64 << 20
 MAX_LOGGED_ERRORS = 20
-#: Edits between two cancellation polls, and functions walked between two.
+#: Edits between two cancellation polls at most (an edit also polls once :data:`POLL_INTERVAL` seconds passed since
+#: the last poll), and functions walked between two.
 EDIT_POLL = 1024
 FUNCTION_POLL = 256
+#: Entry functions of the view looked at when deciding what on a vector table is analysis code.
+MAX_ENTRY_FUNCTIONS = 4096
 #: Functions whose MLIL is walked at most, expression nodes looked at per instruction, and their nesting depth.
 MAX_FUNCTIONS = 1 << 18
 MAX_NODES = 4096
@@ -505,6 +509,14 @@ def _commit(bv, token) -> None:
         commit(token)
 
 
+def _function_key(function: Any) -> Tuple[int, str]:
+    """``(start, platform name)`` of a function; the architecture name stands in when it has no platform name."""
+    name = str(getattr(getattr(function, "platform", None), "name", "") or "")
+    if not name:
+        name = str(getattr(getattr(function, "arch", None), "name", "") or "")
+    return int(function.start), name
+
+
 class _Writer:
     """Applies one plan and counts what happened; one failing edit never stops the others."""
 
@@ -515,13 +527,21 @@ class _Writer:
         self.ours = ours
         self.edits = 0
         self.platform: Optional[Any] = None
+        self._entries: Optional[FrozenSet[Tuple[int, str]]] = None
+        self._due = time.monotonic() + POLL_INTERVAL
         self._comments: Dict[int, List[str]] = {}
         self._site_comments: Dict[Tuple[int, int], List[str]] = {}
 
     def check(self) -> None:
+        """Count one edit and ask ``cancelled`` every :data:`EDIT_POLL` edits or :data:`POLL_INTERVAL` seconds."""
         self.edits += 1
-        if self.edits % EDIT_POLL == 0 and self.cancelled is not None and self.cancelled():
-            raise AnalysisCancelled("cancelled while applying")
+        if self.cancelled is None:
+            return
+        now = time.monotonic()
+        if self.edits % EDIT_POLL == 0 or now >= self._due:
+            self._due = now + POLL_INTERVAL
+            if self.cancelled():
+                raise AnalysisCancelled("cancelled while applying")
 
     def error(self, text: str) -> None:
         self.summary.errors += 1
@@ -581,13 +601,73 @@ class _Writer:
             self.error(f"no thumb2 platform: {exc}")
         return self.platform
 
-    def remove_analysis_functions(self, address: int, keep_thumb: bool) -> None:
+    def entry_keys(self) -> FrozenSet[Tuple[int, str]]:
+        """The view's entry functions (``entry_function`` and ``entry_functions``) as :func:`_function_key` keys.
+
+        A key holds the platform as well as the start, so another function
+        at the entry point (one the user made in the other instruction set)
+        is not taken for the entry function.
+        """
+        if self._entries is not None:
+            return self._entries
+        keys: Set[Tuple[int, str]] = set()
+        try:
+            entry = getattr(self.bv, "entry_function", None)
+            if entry is not None:
+                keys.add(_function_key(entry))
+        except Exception as exc:  # no entry function API: rely on the other signs
+            log("debug", f"no entry function: {exc}")
+        try:
+            for function in itertools.islice(getattr(self.bv, "entry_functions", None) or (), MAX_ENTRY_FUNCTIONS):
+                keys.add(_function_key(function))
+        except Exception as exc:
+            log("debug", f"no entry functions: {exc}")
+        self._entries = frozenset(keys)
+        return self._entries
+
+    def is_entry(self, function: Any) -> bool:
+        """Whether ``function`` is one of the view's entry functions (same start and platform)."""
+        try:
+            key = _function_key(function)
+        except Exception as exc:
+            log("debug", f"could not read a function's start or platform: {exc}")
+            return False
+        return key in self.entry_keys()
+
+    def users_work(self, function: Any, address: int, entry: bool, own: str) -> bool:
+        """Whether ``function`` at ``address`` on a vector table carries the user's own work.
+
+        That is a user symbol that names code (not a data name, not ``own``
+        and not a handler name an earlier run gave), or user annotations.
+        ``entry`` says ``function`` itself is the view's entry function,
+        which is not judged by its annotations (Binary Ninja creates it as a
+        user function); any other function at the entry point is.
+        """
+        try:
+            symbol = self.bv.get_symbol_at(address)
+        except Exception as exc:
+            log("debug", f"could not read the symbol at {address:#x}: {exc}")
+            symbol = None
+        if symbol is not None and not getattr(symbol, "auto", True) and \
+                getattr(symbol, "type", None) != bn.SymbolType.DataSymbol and \
+                str(symbol.name) not in (own, self.ours.get(address)):
+            return True
+        return not entry and bool(getattr(function, "has_user_annotations", False))
+
+    def remove_analysis_functions(self, address: int, keep_thumb: bool, own: str = "") -> None:
         """Remove the functions analysis created at ``address`` (all of them, or those not decoded as Thumb).
 
         A Mapped view's entry point is the load address, so analysis
         disassembles the vector table there as code; an armv7 view may also
-        hold ARM-mode functions at Thumb handler addresses.  Functions the user
-        created are left alone.
+        hold ARM-mode functions at Thumb handler addresses.  At a handler
+        address (``keep_thumb``) only auto functions that are not Thumb are
+        removed: functions the user created are left alone.  On a vector
+        table (``own`` is its symbol) ``auto`` does not tell analysis code
+        apart, because Binary Ninja reports the entry function as created by
+        the user, so every function is removed unless it carries the user's
+        own work (see :meth:`users_work`).  Whether a function is the entry
+        function is decided per function (start and platform), not per
+        address, so a function the user changed beside it is kept.
         """
         try:
             found = list(self.bv.get_functions_at(address))
@@ -596,7 +676,10 @@ class _Writer:
             return
         for existing in found:
             arch = str(getattr(getattr(existing, "arch", None), "name", "") or "")
-            if not getattr(existing, "auto", False) or (keep_thumb and arch in ("thumb2", "")):
+            if keep_thumb:
+                if not getattr(existing, "auto", False) or arch in ("thumb2", ""):
+                    continue
+            elif self.users_work(existing, address, self.is_entry(existing), own):
                 continue
             try:
                 self.bv.remove_user_function(existing)
@@ -711,7 +794,7 @@ class _Writer:
 
     def tables(self, layouts: Sequence[TableLayout]) -> None:
         for layout in layouts:
-            self.remove_analysis_functions(layout.address, keep_thumb=False)
+            self.remove_analysis_functions(layout.address, keep_thumb=False, own=layout.symbol)
             size = max((f.end for f in layout.fields), default=4)
             type_obj = self.struct_type(layout.type_name, layout.fields, size)
             self.data_var(layout.address, type_obj, layout.symbol)
@@ -727,6 +810,8 @@ def _run(bv, cancelled: Cancelled, ours: Dict[int, str], body: Callable[[_Writer
         with _undo_group(bv) as state:
             try:
                 body(writer)
+                if cancelled is not None and cancelled():  # Cancel pressed after the last poll undoes the step too
+                    raise AnalysisCancelled("cancelled while applying")
             except AnalysisCancelled:
                 summary.cancelled = True
                 raise
@@ -812,6 +897,43 @@ def previous_names(bv) -> Dict[int, str]:
         if isinstance(entry, dict) and isinstance(entry.get("address"), int) and isinstance(entry.get("name"), str):
             names[entry["address"]] = entry["name"]
     return names
+
+
+def keep_earlier_names(bv, summary: Dict[str, Any], earlier: Dict[int, str],
+                       notes: Optional[List[str]] = None) -> Dict[str, Any]:
+    """``summary`` with the handler names of ``earlier`` (an earlier run's) that it does not list and that the view
+    still shows, so a run that stops early does not make the next one take them for the user's names.
+
+    The stored list holds at most :data:`MAX_HANDLERS` names, every name one
+    run can give, so this run's names always fit.  Earlier names past it
+    (only reached when runs with different settings named more handlers than
+    that in all) are dropped with a warning, which is logged and added to
+    ``notes`` (the report's notes) when given.
+    """
+    handlers = list(summary.get("handlers") or [])
+    listed = {entry.get("address") for entry in handlers if isinstance(entry, dict)}
+    dropped = 0
+    for address, name in earlier.items():
+        if address in listed:
+            continue
+        try:
+            symbol = bv.get_symbol_at(address)
+        except Exception as exc:
+            log("debug", f"could not read the symbol at {address:#x}: {exc}")
+            continue
+        if symbol is None or str(symbol.name) != name:
+            continue
+        if len(handlers) < MAX_HANDLERS:
+            handlers.append({"address": address, "name": name})
+        else:
+            dropped += 1
+    if dropped:
+        text = (f"{dropped} handler names an earlier run gave were not remembered (the view keeps at most "
+                f"{MAX_HANDLERS}); the next run keeps them as the user's names.")
+        log("warn", text)
+        if notes is not None and text not in notes:
+            notes.append(text)
+    return dict(summary, handlers=handlers)
 
 
 def store_state(bv, summary: Dict[str, Any]) -> bool:

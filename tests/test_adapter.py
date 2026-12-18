@@ -8,11 +8,14 @@ import binaryninja as bn
 import pytest
 
 from cortexm_bringup import bn_adapter as adapter
+from cortexm_bringup.core import report
+from cortexm_bringup.core.arch import MAX_IRQS
 from cortexm_bringup.core.bringup import analyze, finish
 from cortexm_bringup.core.errors import AnalysisCancelled
 from cortexm_bringup.core.model import Existing, Image
 from cortexm_bringup.core.report import metadata_summary
 from cortexm_bringup.core.svd import parse_svd
+from cortexm_bringup.core.vectors import MAX_TABLES
 
 from fwgen import FLASH, SCS, SCS_NS, Firmware, basic_image, sequence, standard_table, svd_xml
 from views import mapped_view
@@ -654,3 +657,215 @@ def test_named_type_references_render_like_binary_ninja():
     assert str(bn.Type.named_type_from_registered_type(view, "cortexm_I")) == "cortexm_I"
     assert bn.Type.named_type_from_registered_type(view, "missing").named_type_class ==         bn.NamedTypeReferenceClass.UnknownNamedTypeClass
 
+
+
+# --------------------------------------------------------------------------- the entry function, cancellation, earlier names
+
+
+def test_the_entry_function_on_a_vector_table_is_removed():
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    (entry,) = view.get_functions_at(FLASH)
+    # as in Binary Ninja, the entry point is a user function; whether creating it counts as a user change is not
+    # relied on
+    assert entry.auto is False and view.entry_function is entry
+    entry.user_annotations = True
+    _image, plan = plan_for(view)
+    summary = adapter.apply_pass1(view, plan)
+    assert summary.functions_removed == 1 and view.get_functions_at(FLASH) == []
+    removed = "Functions removed (code found on a vector table, or in the wrong instruction set)"
+    assert dict(summary.rows())[removed] == "1"
+
+
+def test_functions_on_a_vector_table_that_carry_the_users_work_are_kept():
+    fw = Firmware(FLASH, 0x10000)
+    standard_table(fw, 0, irqs=2)
+    app = standard_table(fw, 0x8000, irqs=2)
+    thumb = bn.Architecture["thumb2"].standalone_platform
+    arm = bn.Architecture["armv7"].standalone_platform
+    view = mapped_view(fw)
+    entry = view.get_function_at(FLASH)
+    view.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, FLASH, "boot_code"))  # the user named the code
+    annotated = view.create_user_function(app.address, thumb)
+    annotated.user_annotations = True  # the user changed it
+    view.create_user_function(app.address, arm)  # a user function nobody changed: code made from table data
+    _image, plan = plan_for(view)
+    summary = adapter.apply_pass1(view, plan)
+    assert summary.functions_removed == 1 and view.get_function_at(app.address, arm) is None
+    assert view.get_function_at(FLASH) is entry and view.get_function_at(app.address, thumb) is annotated
+    names = mapped_view(fw)  # a data name of the table, or this plugin's own table name, keeps nothing
+    names.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, FLASH, "g_pfnVectors"))
+    names.create_user_function(app.address, thumb)
+    names.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, app.address, "__vector_table_08008000"))
+    _image, plan = plan_for(names)
+    assert adapter.apply_pass1(names, plan).functions_removed == 2
+    assert names.get_functions_at(FLASH) == [] and names.get_functions_at(app.address) == []
+
+
+def test_functions_on_a_vector_table_without_the_entry_api(monkeypatch):
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    view.get_function_at(FLASH).user_annotations = True
+    monkeypatch.setattr(bn.BinaryView, "entry_function", property(lambda self: 1 / 0))
+    monkeypatch.setattr(bn.BinaryView, "entry_functions", property(lambda self: 1 / 0))
+    _image, plan = plan_for(view)
+    assert adapter.apply_pass1(view, plan).functions_removed == 0  # without the entry point, annotations keep it
+    assert any("no entry function" in t for _l, t, _g in bn.LOG)
+    plain_view = mapped_view(fw)
+    real = plain_view.get_symbol_at
+    monkeypatch.setattr(plain_view, "get_symbol_at", lambda addr, namespace=None: 1 / 0 if addr == FLASH else
+                        real(addr, namespace))
+    _image, plan = plan_for(plain_view)
+    assert adapter.apply_pass1(plain_view, plan).functions_removed == 1
+    assert any("could not read the symbol at 0x8000000" in t for _l, t, _g in bn.LOG)
+
+
+def test_the_readme_says_which_functions_on_a_vector_table_are_kept():
+    """The Handlers text of the README matches the code: a change keeps a function, except the entry function."""
+    readme_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md")
+    with open(readme_path, encoding="utf-8") as handle:
+        readme = " ".join(handle.read().split())
+    assert "its load address, as a user function) unless the user named them as code or, for functions other " \
+           "than that entry function, changed them;" in readme
+    assert "unless the user named them as code or changed them" not in readme
+    # what that sentence describes: a changed entry function is removed, a changed function elsewhere on a table is
+    # kept, and an entry function the user named as code is kept
+    fw = Firmware(FLASH, 0x10000)
+    standard_table(fw, 0, irqs=2)
+    app = standard_table(fw, 0x8000, irqs=2)
+    thumb = bn.Architecture["thumb2"].standalone_platform
+    changed = mapped_view(fw)
+    changed.get_function_at(FLASH).user_annotations = True
+    elsewhere = changed.create_user_function(app.address, thumb)
+    elsewhere.user_annotations = True
+    _image, plan = plan_for(changed)
+    assert adapter.apply_pass1(changed, plan).functions_removed == 1
+    assert changed.get_functions_at(FLASH) == [] and changed.get_function_at(app.address, thumb) is elsewhere
+    named = mapped_view(fw)
+    entry = named.get_function_at(FLASH)
+    entry.user_annotations = True
+    named.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, FLASH, "boot_code"))
+    _image, plan = plan_for(named)
+    assert adapter.apply_pass1(named, plan).functions_removed == 0 and named.get_function_at(FLASH) is entry
+    # "other than that entry function" includes a function at the entry point itself in the other instruction set
+    beside = mapped_view(fw, "armv7")
+    mine = beside.create_user_function(FLASH, thumb)
+    mine.user_annotations = True
+    _image, plan = plan_for(beside)
+    assert adapter.apply_pass1(beside, plan).functions_removed == 1 and beside.get_functions_at(FLASH) == [mine]
+
+
+def test_a_changed_function_beside_the_entry_function_at_its_address_is_kept():
+    """Entry status is decided per function (start and platform), not per address."""
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw, "armv7")  # the entry function: armv7, at the load address (FLASH)
+    arm = bn.Architecture["armv7"].standalone_platform
+    thumb = bn.Architecture["thumb2"].standalone_platform
+    entry = view.get_function_at(FLASH, arm)
+    assert entry is view.entry_function and entry.auto is False
+    mine = view.create_user_function(FLASH, thumb)  # the user made a Thumb function there and changed it
+    mine.user_annotations = True
+    entry.user_annotations = True  # the entry function is not judged by its annotations
+    _image, plan = plan_for(view)
+    summary = adapter.apply_pass1(view, plan)
+    assert summary.functions_removed == 1
+    assert view.get_function_at(FLASH, arm) is None and view.get_function_at(FLASH, thumb) is mine
+    assert view.get_functions_at(FLASH) == [mine]
+    # an unchanged Thumb function the user made there is still code made from table data and is removed
+    plain_view = mapped_view(fw, "armv7")
+    plain_view.create_user_function(FLASH, thumb)
+    _image, plan = plan_for(plain_view)
+    assert adapter.apply_pass1(plain_view, plan).functions_removed == 2 and plain_view.get_functions_at(FLASH) == []
+
+
+def test_entry_functions_are_told_apart_by_platform_with_the_architecture_as_fallback(monkeypatch):
+    class Named:
+        def __init__(self, name):
+            self.name = name
+
+    class Bare:
+        start = FLASH
+        platform = None
+        arch = Named("armv7")
+
+    class Unnamed(Bare):
+        platform = Named("")
+
+    class Odd:
+        @property
+        def start(self):
+            raise RuntimeError("gone")
+
+    assert adapter._function_key(Bare()) == (FLASH, "armv7") == adapter._function_key(Unnamed())
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw, "armv7")
+    writer = adapter._Writer(view, adapter.ApplySummary(), None, {})
+    assert writer.entry_keys() == frozenset({(FLASH, "armv7")})
+    assert writer.is_entry(view.get_function_at(FLASH)) and writer.is_entry(Bare())
+    assert not writer.is_entry(view.create_user_function(FLASH, bn.Architecture["thumb2"].standalone_platform))
+    assert not writer.is_entry(Odd()) and any("could not read a function's start or platform" in t
+                                              for _l, t, _g in bn.LOG)
+    # entry_functions is read as well as entry_function, and the keys are read once per run
+    second = view.add_fake_function(FLASH + 0x400, bn.Architecture["thumb2"].standalone_platform, entry=True)
+    other = adapter._Writer(view, adapter.ApplySummary(), None, {})
+    assert other.entry_keys() == frozenset({(FLASH, "armv7"), (second.start, "thumb2")})
+    monkeypatch.setattr(bn.BinaryView, "entry_functions", property(lambda self: 1 / 0))
+    assert other.entry_keys() == frozenset({(FLASH, "armv7"), (second.start, "thumb2")})
+
+
+def test_cancel_is_seen_without_waiting_for_a_poll():
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    image, plan = plan_for(view)
+    before = view.functions
+    summary = adapter.apply_pass1(view, plan, cancelled=lambda: True)  # far fewer edits than EDIT_POLL
+    assert summary.cancelled and summary.reverted and view.functions == before and view.comments == {}
+    function = thumb_function(view, FLASH + 0x400)
+    decoded = finish(plan, image, sequence([(SCS + 0x100, 1)]))
+    second = adapter.apply_pass2(view, decoded, {FLASH + 0x400: function}, cancelled=lambda: True)
+    assert second.cancelled and second.reverted and function.comments == {}
+    assert adapter.apply_pass2(view, decoded, {FLASH + 0x400: function}, cancelled=lambda: False).comments == 1
+
+
+def test_applying_polls_on_the_clock_between_edit_polls(monkeypatch):
+    monkeypatch.setattr(adapter, "POLL_INTERVAL", 0)
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    _image, plan = plan_for(view)
+    asked = []
+
+    def cancel_on_third():
+        asked.append(1)
+        return len(asked) >= 3
+
+    summary = adapter.apply_pass1(view, plan, cancelled=cancel_on_third)
+    assert summary.cancelled and summary.reverted and len(asked) == 3  # stopped at the third edit
+
+
+def test_earlier_names_the_view_still_shows_are_kept_in_the_summary(monkeypatch):
+    view = mapped_view(basic_image(irqs=2)[0])
+    view.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x200, "IRQ5_Handler"))
+    view.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, 0x300, "renamed_by_the_user"))
+    summary = {"format": "cortexm-bringup", "handlers": [{"address": 0x100, "name": "Reset_Handler"}]}
+    earlier = {0x100: "Old_Handler", 0x200: "IRQ5_Handler", 0x300: "IRQ6_Handler", 0x400: "IRQ7_Handler"}
+    kept = adapter.keep_earlier_names(view, summary, earlier)
+    assert kept["handlers"] == [{"address": 0x100, "name": "Reset_Handler"}, {"address": 0x200, "name": "IRQ5_Handler"}]
+    assert kept["format"] == "cortexm-bringup" and len(summary["handlers"]) == 1  # the summary itself is not changed
+    assert not any("were not remembered" in t for _l, t, _g in bn.LOG)
+    monkeypatch.setattr(adapter, "MAX_HANDLERS", 1)
+    notes = []
+    for _run in range(2):
+        assert adapter.keep_earlier_names(view, summary, earlier, notes)["handlers"] == summary["handlers"]
+    # only the name the view still shows counts as dropped, and the report gets the warning once
+    text = ("1 handler names an earlier run gave were not remembered (the view keeps at most 1); the next run keeps "
+            "them as the user's names.")
+    assert notes == [text] and ("warn", text) in [(level, t) for level, t, _g in bn.LOG]
+    monkeypatch.setattr(adapter, "MAX_HANDLERS", report.MAX_HANDLERS)
+    monkeypatch.setattr(view, "get_symbol_at", lambda addr, namespace=None: 1 / 0)
+    assert adapter.keep_earlier_names(view, summary, earlier)["handlers"] == summary["handlers"]
+    assert any("could not read the symbol at 0x200" in t for _l, t, _g in bn.LOG)
+
+
+def test_the_stored_handler_cap_is_every_name_one_run_can_give():
+    # MAX_TABLES tables (VTOR tables included) of at most 16 system entries and MAX_IRQS interrupts each
+    assert adapter.MAX_HANDLERS == report.MAX_HANDLERS == MAX_TABLES * (16 + MAX_IRQS) == 32768

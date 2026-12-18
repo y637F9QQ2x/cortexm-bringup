@@ -67,12 +67,16 @@ come from the `Cortex-M Bring-up` logger.
   shared targets take the name of their lowest slot; every slot list is in a
   comment. External interrupts are `<NAME>_IRQHandler` with the names of the
   `<interrupt>` elements of an SVD file, else `IRQ<n>_Handler`. Tables other
-  than the primary one add `_<address>` to the names. Each table gets a
+  than the primary one add `_<address>` to the names, and a name given twice
+  gets `_2`, `_3`, ... Names stay within 128 characters: a long SVD name is
+  shortened, never the `_IRQHandler`, table or `_<n>` part. Each table gets a
   structure type (`cortexm_vectors_<address>`), a symbol (`__vector_table`)
-  and data references from its slots to the handlers. Functions Binary
-  Ninja's analysis created on a vector table (a Mapped view's entry point is
-  its load address) or in the ARM instruction set at a Thumb handler address
-  are removed; functions the user created are kept.
+  and data references from its slots to the handlers. Functions on a vector
+  table are removed (Binary Ninja creates one at a Mapped view's entry point,
+  its load address, as a user function) unless the user named them as code
+  or, for functions other than that entry function, changed them; so are
+  functions Binary Ninja's analysis created in the ARM instruction set at a
+  Thumb handler address, while functions the user created there are kept.
 - **SRAM.** An unbacked, writable segment ends at the initial stack pointer
   (rounded up to 1 KiB) and starts at the start of its region (0x20000000 for
   SRAM, 0x60000000 or 0x80000000 for external RAM, the 1 MiB block of the
@@ -137,12 +141,13 @@ come from the `Cortex-M Bring-up` logger.
   profile, the missing blocks are added. Evidence that disagrees with the
   setting or the SVD is reported.
 - **Safe on any input.** Every read is bounds-checked and every search is
-  capped (scan candidates per region, tables, interrupts, SG instructions,
-  functions read, register writes, bit-band accesses, regions, report rows
-  and lines, warnings); SVD files are parsed without DTDs, entities or name
-  interning, with size, depth, element, distinct-name and tag-length limits,
-  and repeated problems in them are counted rather than listed. A cap that
-  is reached is a warning in the report, never a crash.
+  capped (scan candidates per region and per image, tables, interrupts, SG
+  instructions, functions read, register writes, bit-band accesses, regions,
+  report rows and lines, warnings, handler names remembered across runs);
+  SVD files are parsed without DTDs, entities or name interning, with size,
+  depth, element, distinct-name and tag-length limits, and repeated problems
+  in them are counted rather than listed. A cap that is reached is a warning
+  in the report, never a crash.
 
 ## Installation
 
@@ -176,8 +181,10 @@ Notes:
   reverts it) and skips pass 2.
 - Running a command again is safe: existing segments are kept, user names
   are never replaced (the plugin updates only names it gave itself, for
-  example when an SVD adds interrupt names), data typed differently by the
-  user is left alone, and only `[cortexm]` comment lines are replaced.
+  example when an SVD adds interrupt names; it remembers them as soon as
+  pass 1 is applied, so this holds after a run that stopped later too), data
+  typed differently by the user is left alone, and only `[cortexm]` comment
+  lines are replaced.
 - With `Reset_Handler` open,
   `Plugins > Main Finder > Find From Current Function (Report Only)` (or
   `Find and Annotate From Current Function`) of Main Finder (`entry-finder`),

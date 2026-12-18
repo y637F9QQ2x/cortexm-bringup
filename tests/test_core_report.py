@@ -4,13 +4,16 @@ import dataclasses
 import json
 
 from cortexm_bringup.core import report
-from cortexm_bringup.core.bringup import analyze, finish, not_decoded
-from cortexm_bringup.core.model import Image, Region, Unresolved
+from cortexm_bringup.core.arch import MAX_IRQS
+from cortexm_bringup.core.bringup import BringupOptions, analyze, finish, not_decoded
+from cortexm_bringup.core.model import APPLY, CANDIDATE, Image, Region, Unresolved
 from cortexm_bringup.core.report import (COMMENT_PREFIX, comment_line, markdown, md_escape, merge_comment,
                                          metadata_summary, plain, plaintext, strip_comment)
 from cortexm_bringup.core.svd import parse_svd
+from cortexm_bringup.core.vectors import MAX_TABLES
 
-from fwgen import FLASH, PMSAV7_PROBE, SCS, Firmware, basic_image, event, sequence, standard_table, svd_xml
+from fwgen import (FLASH, PMSAV7_PROBE, SCS, Firmware, back_to_back_tables, basic_image, event, sequence,
+                   standard_table, svd_xml)
 
 
 def full_run():
@@ -111,6 +114,40 @@ def test_metadata_summary_round_trips_through_json():
     assert metadata_summary(plan, finish(plan, fw.image(), [event(SCS + 0xD08, None)]))["sram"] == \
         [0x20000000, 0x20020000]
     assert len(sequence(PMSAV7_PROBE)) == 7
+
+
+#: Handler targets of one full table of back_to_back_tables: 10 system entries and every interrupt.
+FULL_TABLE_NAMES = 10 + MAX_IRQS
+
+
+def test_metadata_summary_keeps_every_handler_name_of_the_largest_plan():
+    fw = back_to_back_tables(MAX_TABLES, MAX_IRQS)
+    plan = analyze(fw.image(), options=BringupOptions(map_core_peripherals=False))
+    assert len(plan.tables) == MAX_TABLES and all(t.status == APPLY for t in plan.tables)
+    assert len(plan.names) == MAX_TABLES * FULL_TABLE_NAMES > 4096  # far more than the old cap of 4096
+    handlers = metadata_summary(plan, not_decoded(plan))["handlers"]
+    assert len(handlers) == len(plan.names)
+    assert handlers == [{"address": n.target, "name": n.name} for n in plan.names]
+    assert len(plan.names) <= report.MAX_HANDLERS
+
+
+def test_metadata_summary_keeps_the_names_of_tables_found_through_vtor_too():
+    half = MAX_TABLES // 2
+    # tables with their stack in external RAM are only candidates for the scan; VTOR writes apply them in pass 2
+    fw = back_to_back_tables(MAX_TABLES, MAX_IRQS, [0x20001000] * half + [0x60001000] * half)
+    image = fw.image()
+    plan = analyze(image, options=BringupOptions(map_core_peripherals=False))
+    assert [t.status for t in plan.tables] == [APPLY] * half + [CANDIDATE] * half
+    size = 4 * (16 + MAX_IRQS)
+    writes = [event(SCS + 0xD08, FLASH + size * index, site=FLASH + 0x10 + 2 * index)
+              for index in range(half, MAX_TABLES)]
+    decoded = finish(plan, image, writes)
+    assert len(decoded.tables) == half and all(t.status == APPLY for t in decoded.tables)
+    names = tuple(plan.names) + tuple(decoded.names)
+    assert len(names) == MAX_TABLES * FULL_TABLE_NAMES
+    handlers = metadata_summary(plan, decoded)["handlers"]
+    assert handlers == [{"address": n.target, "name": n.name} for n in names]
+    assert len({entry["address"] for entry in handlers}) == len(handlers)
 
 
 def test_section_lines_are_capped_like_rows(monkeypatch):

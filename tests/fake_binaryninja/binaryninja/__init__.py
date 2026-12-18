@@ -7,8 +7,9 @@ Module-level lists record what the plugin did; ``reset()`` clears every piece
 of shared state between tests.
 
 The view models segments and sections (a section must lie inside a segment),
-functions per platform (user or found by analysis, the Mapped view's entry
-function included), user and auto symbols, structure types built with
+functions per platform (user or found by analysis, and the Mapped view's entry
+function, which like Binary Ninja's is not ``auto``: the entry point is
+created as a user function), user and auto symbols, structure types built with
 ``StructureBuilder`` and named references to them, data variables, data
 references, address and function comments, metadata (stored as Binary Ninja
 stores it: integers unsigned), undo (an exception inside a transaction
@@ -1044,6 +1045,8 @@ class Function:
         self._start = start
         self._platform = platform
         self._auto = auto
+        #: Test setup: whether the user changed the function (its type, variables, ...).
+        self.user_annotations = False
         self.comments: Dict[int, str] = {}
         self._mlil: Optional[MediumLevelILFunction] = None
 
@@ -1065,8 +1068,13 @@ class Function:
 
     @property
     def auto(self) -> bool:
-        """Whether analysis (not the user) created the function."""
+        """Whether analysis found the function (False for user functions and for the view's entry function)."""
         return self._auto
+
+    @property
+    def has_user_annotations(self) -> bool:
+        """Whether the function has ever been changed by the user."""
+        return self.user_annotations
 
     @property
     def mlil(self) -> Optional[MediumLevelILFunction]:
@@ -1161,6 +1169,7 @@ class BinaryView:
         self._sections = {s.name: s for s in (sections or [])}
         self.comments: Dict[int, str] = {}
         self._functions: Dict[Tuple[int, str], Function] = {}
+        self._entry_keys: List[Tuple[int, str]] = []
         self._user_symbols: Dict[int, CoreSymbol] = {}
         self._auto_symbols: Dict[int, CoreSymbol] = {}
         self._metadata: Dict[str, Any] = {}
@@ -1253,12 +1262,23 @@ class BinaryView:
     def functions(self) -> List[Function]:
         return [self._functions[k] for k in sorted(self._functions)]
 
-    def add_fake_function(self, start: int, platform: Optional[Platform] = None) -> Function:
-        """Test helper (not part of the real API): a function found by analysis."""
+    def add_fake_function(self, start: int, platform: Optional[Platform] = None, entry: bool = False) -> Function:
+        """Test helper (not part of the real API): a function found by analysis, or with ``entry`` the view's entry
+        function, which Binary Ninja creates as a user function (``auto`` is False)."""
         platform = platform if platform is not None else Architecture["thumb2"].standalone_platform
-        func = Function(self, start, platform, auto=True)
+        func = Function(self, start, platform, auto=not entry)
         self._functions[(start, platform.name)] = func
+        if entry:
+            self._entry_keys.append((start, platform.name))
         return func
+
+    @property
+    def entry_function(self) -> Optional[Function]:
+        return next(iter(self.entry_functions), None)
+
+    @property
+    def entry_functions(self) -> List[Function]:
+        return [self._functions[key] for key in self._entry_keys if key in self._functions]
 
     def get_functions_at(self, addr: int) -> List[Function]:
         return [f for (a, _p), f in sorted(self._functions.items()) if a == addr]

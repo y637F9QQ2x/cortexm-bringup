@@ -4,16 +4,21 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .arch import COMMENT_PREFIX, region_name
+from .arch import COMMENT_PREFIX, MAX_IRQS, region_name
 from .model import APPLY, BASE_MISMATCH, CANDIDATE, Decoded, Plan, VectorTable
 from .naming import Spans, format_slots
 from .programming import size_text
+from .vectors import MAX_TABLES, SYSTEM_WORDS
 
-__all__ = ["COMMENT_PREFIX", "MAX_ROWS", "METADATA_FORMAT", "METADATA_VERSION", "comment_line", "markdown",
-           "md_escape", "merge_comment", "metadata_summary", "plain", "plaintext", "strip_comment"]
+__all__ = ["COMMENT_PREFIX", "MAX_HANDLERS", "MAX_ROWS", "METADATA_FORMAT", "METADATA_VERSION", "comment_line",
+           "markdown", "md_escape", "merge_comment", "metadata_summary", "plain", "plaintext", "strip_comment"]
 
 #: Rows of one report table before the rest are counted.
 MAX_ROWS = 512
+#: Handler names remembered in the view's metadata: every name one run can give, so none is ever cut.  A run names at
+#: most :data:`~.vectors.MAX_TABLES` tables (those found through VTOR count toward the same limit), and a table names
+#: at most one target per entry (16 system entries and :data:`~.arch.MAX_IRQS` interrupts).
+MAX_HANDLERS = MAX_TABLES * (SYSTEM_WORDS + MAX_IRQS)
 #: Longest text from the image (names, descriptions) shown in a report cell, a comment or the metadata.
 MAX_SHOWN = 256
 METADATA_FORMAT = "cortexm-bringup"
@@ -373,7 +378,7 @@ def metadata_summary(plan: Plan, decoded: Decoded) -> Dict[str, Any]:
         "applied": plan.apply,
         "tables": tables,
         "handlers": [{"address": n.target, "name": plain(n.name, MAX_SHOWN)}
-                     for n in (tuple(plan.names) + tuple(decoded.names))[:MAX_ROWS * 8]],
+                     for n in (tuple(plan.names) + tuple(decoded.names))[:MAX_HANDLERS]],
         "blocks": [b.symbol for b in tuple(plan.blocks) + tuple(decoded.blocks)],
         "veneers": [[v.address, v.target] for v in plan.veneers if v.kind == "veneer"][:MAX_ROWS],
         "vtor": [{"site": w.site, "outcome": plain(w.outcome, MAX_SHOWN)} for w in decoded.vtor][:MAX_ROWS],

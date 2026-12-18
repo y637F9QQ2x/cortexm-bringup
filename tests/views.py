@@ -15,7 +15,8 @@ def mapped_view(fw: Firmware, arch: str = "thumb2", filename: str = "firmware.bi
 
     Like Binary Ninja's Mapped view, the load address is an entry point, so
     analysis has created a function there (with the view's platform) unless
-    ``entry`` is false.
+    ``entry`` is false.  As in Binary Ninja, that entry function is not
+    ``auto``: the entry point is created as a user function.
     """
     architecture = bn.Architecture[arch]
     flags = bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentExecutable
@@ -23,5 +24,5 @@ def mapped_view(fw: Firmware, arch: str = "thumb2", filename: str = "firmware.bi
                          segments=segments if segments is not None else [bn.Segment(fw.base, len(fw.data), flags)],
                          filename=filename)
     if entry:
-        view.add_fake_function(fw.base, architecture.standalone_platform)
+        view.add_fake_function(fw.base, architecture.standalone_platform, entry=True)
     return view

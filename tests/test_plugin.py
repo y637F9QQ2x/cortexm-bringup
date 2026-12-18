@@ -6,7 +6,7 @@ import pytest
 from cortexm_bringup import bn_adapter as adapter
 from cortexm_bringup import plugin
 
-from fwgen import FLASH, SCS, Firmware, basic_image, standard_table, svd_xml
+from fwgen import FLASH, SCS, Firmware, back_to_back_tables, basic_image, standard_table, svd_xml
 from views import mapped_view
 
 
@@ -392,3 +392,120 @@ def test_cancel_while_binary_ninja_is_still_busy(monkeypatch):
     assert any("Cancelled while Binary Ninja was analyzing" in n for n in task.notes)
     assert any(text.startswith("Cortex-M Bring-up: Waiting for analysis (Analyzing") for text in task.progress_history)
     assert view.get_symbol_at(table.targets[1]).name == "Reset_Handler"
+
+
+def cancelling(monkeypatch, name, task):
+    """Make ``adapter.<name>`` press Cancel on ``task`` as it starts (with the shipped poll settings)."""
+    real = getattr(adapter, name)
+
+    def wrapper(*args, **kwargs):
+        task.cancel()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, name, wrapper)
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_cancel_while_pass_1_is_applied_undoes_it(monkeypatch, decode):
+    view, _table = analyzed_view()
+    settings().set_bool("cortexm_bringup.decodeStores", decode)
+    task = plugin.BringUpTask(view)
+    cancelling(monkeypatch, "apply_pass1", task)
+    before = view.functions
+    plugin._launch(view, task)
+    assert not task.completed and task.summary.cancelled and task.summary.reverted
+    assert view.functions == before and view.analysis_waits == 0 and not bn.REPORTS
+    assert adapter.stored_state(view) is None
+    assert not any("Cancelled while Binary Ninja was analyzing" in n for n in task.notes)
+
+
+def test_cancel_while_pass_2_is_applied_undoes_only_pass_2(monkeypatch):
+    view, table = analyzed_view()
+    task = plugin.BringUpTask(view)
+    cancelling(monkeypatch, "apply_pass2", task)
+    plugin._launch(view, task)
+    assert not task.completed and task.summary.cancelled and task.summary.reverted and not bn.REPORTS
+    function = view.get_function_at(table.targets[1], bn.Architecture["thumb2"].standalone_platform)
+    assert function.get_comment_at(table.targets[1] + 2) == ""  # the VTOR comment of pass 2 was undone
+    assert view.get_symbol_at(table.targets[1]).name == "Reset_Handler"  # pass 1 stays
+    state = adapter.stored_state(view)
+    assert state["decoded"] is False and {"address": table.targets[1], "name": "Reset_Handler"} in state["handlers"]
+
+
+def test_a_rerun_after_a_cancelled_wait_updates_the_names_pass_1_gave(tmp_path):
+    view, table = analyzed_view()
+    hook = view.analysis_hook
+    task = plugin.BringUpTask(view)
+    view.analysis_hook = lambda bv: task.cancel()
+    plugin._launch(view, task)
+    assert not task.completed and view.get_symbol_at(table.targets[16]).name == "IRQ0_Handler"
+    state = adapter.stored_state(view)
+    assert state["decoded"] is False and {"address": table.targets[16], "name": "IRQ0_Handler"} in state["handlers"]
+    path = tmp_path / "dev.svd"
+    path.write_bytes(svd_xml("CM4", (("USART1", 0, "usart"),), num_interrupts=4))
+    view.analysis_hook = hook
+    rerun = plugin.BringUpTask(view, svd_path=str(path))
+    plugin._launch(view, rerun)
+    assert rerun.completed and view.get_symbol_at(table.targets[16]).name == "USART1_IRQHandler"
+    assert rerun.summary.names_kept == 0 and adapter.stored_state(view)["decoded"] is True
+
+
+def test_names_of_an_earlier_run_survive_a_run_that_stops_early():
+    view, table = analyzed_view()
+    assert plugin.bring_up(view).completed
+    state = adapter.stored_state(view)
+    extra = FLASH + 0x3000  # a handler an earlier run named in pass 2 (through a VTOR write), still named so
+    view.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, extra, "IRQ9_Handler_08003000"))
+    state["handlers"].append({"address": extra, "name": "IRQ9_Handler_08003000"})
+    view.store_metadata(adapter.METADATA_KEY, state)
+    task = plugin.BringUpTask(view)
+    view.analysis_hook = lambda bv: task.cancel()
+    plugin._launch(view, task)
+    assert not task.completed
+    handlers = adapter.stored_state(view)["handlers"]
+    assert {"address": extra, "name": "IRQ9_Handler_08003000"} in handlers
+    assert {"address": table.targets[1], "name": "Reset_Handler"} in handlers
+
+
+def test_a_rerun_with_an_svd_renames_every_handler_of_a_run_that_named_thousands(tmp_path):
+    settings().set_bool("cortexm_bringup.decodeStores", False)
+    settings().set_bool("cortexm_bringup.mapCorePeripherals", False)
+    view = mapped_view(back_to_back_tables(9, 496))
+    first = plugin.bring_up(view)
+    assert first.completed and len(first.plan.names) == 9 * 506 > 4096  # more than the old cap of 4096
+    stored = {entry["address"]: entry["name"] for entry in adapter.stored_state(view)["handlers"]}
+    path = tmp_path / "dev.svd"
+    path.write_bytes(svd_xml("CM4", tuple((f"DEV{number}", number, "x") for number in range(496)),
+                             num_interrupts=496))
+    rerun = plugin.BringUpTask(view, svd_path=str(path))
+    plugin._launch(view, rerun)
+    # none of the plugin's own names is taken for the user's, so the SVD renames every interrupt handler
+    assert rerun.completed and rerun.summary.names_kept == 0
+    irqs = [n for n in rerun.plan.names if min(n.slots) >= 16]
+    assert len(irqs) == 9 * 496
+    for handler in irqs:
+        suffix = "" if handler.table == FLASH else f"_{handler.table:08x}"
+        assert handler.name == f"DEV{min(handler.slots) - 16}_IRQHandler{suffix}"
+        assert view.get_symbol_at(handler.target).name == handler.name
+    assert stored == {n.target: n.name for n in first.plan.names}  # every name of the first run was remembered
+    assert {n.target for n in rerun.plan.names} == set(stored)
+    assert not any("were not remembered" in note for note in first.notes + rerun.notes)
+
+
+def test_earlier_names_past_the_stored_cap_are_a_warning_in_the_report(monkeypatch):
+    view, _table = analyzed_view()
+    assert plugin.bring_up(view).completed
+    state = adapter.stored_state(view)
+    extra = FLASH + 0x3000  # a name an earlier run with other settings gave, still shown in the view
+    view.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, extra, "IRQ9_Handler_08003000"))
+    state["handlers"].append({"address": extra, "name": "IRQ9_Handler_08003000"})
+    view.store_metadata(adapter.METADATA_KEY, state)
+    cap = len(state["handlers"]) - 1  # room for this run's names only
+    monkeypatch.setattr(adapter, "MAX_HANDLERS", cap)
+    task = plugin.bring_up(view)
+    assert task.completed
+    text = (f"1 handler names an earlier run gave were not remembered (the view keeps at most {cap}); the next run "
+            "keeps them as the user's names.")
+    assert [n for n in task.notes if "were not remembered" in n] == [text]  # once, though both passes store
+    assert text in bn.REPORTS[-1][3]
+    assert {"address": extra, "name": "IRQ9_Handler_08003000"} not in adapter.stored_state(view)["handlers"]

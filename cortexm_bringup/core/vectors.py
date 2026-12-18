@@ -33,9 +33,9 @@ from .arch import MAINLINE_SLOTS, RESERVED_SLOTS, align_up, irq_cap, region_name
 from .errors import LimitError
 from .model import APPLY, BASE_MISMATCH, CANDIDATE, REJECT, BaseCheck, Image, Profile, VectorTable
 
-__all__ = ["APPLY_RATIO", "MAX_SURVIVORS", "MAX_TABLES", "TABLE_ALIGN", "TableSearch", "classify_slot7",
-           "clamp_irqs", "entry_like", "find_tables", "handler_word", "lpc_checksum", "odd_handler", "table_at",
-           "targets", "valid_sp", "vendor_word"]
+__all__ = ["APPLY_RATIO", "MAX_CANDIDATES", "MAX_SURVIVORS", "MAX_TABLES", "TABLE_ALIGN", "TableSearch",
+           "classify_slot7", "clamp_irqs", "entry_like", "find_tables", "handler_word", "lpc_checksum", "odd_handler",
+           "table_at", "targets", "valid_sp", "vendor_word"]
 
 TABLE_ALIGN = 128
 SYSTEM_WORDS = 16
@@ -46,7 +46,10 @@ APPLY_RATIO = 0.75
 STRONG_TARGETS = 4
 #: Positions of one region that may pass the quick check before the rest of that region is skipped.
 MAX_SURVIVORS = 65536
+#: Positions of the whole image that may pass the full table checks before the rest of the image is skipped.
+MAX_CANDIDATES = 4096
 MAX_TABLES = 64
+#: Positions of the quick check between two cancellation polls (the per-table loops poll on every table).
 TICK_EVERY = 4096
 #: A handler target inside a table followed by this many more table-like entries rules the load address out.
 CONTINUE_WORDS = 4
@@ -264,7 +267,7 @@ def _trim(entries: Tuple[int, ...], address: int, delta: int) -> Tuple[int, ...]
     """Drop entries at or past the first handler target above the table (link addresses)."""
     link = address + delta
     while len(entries) > 2:
-        above = [target for _slot, target in targets(entries) if target >= link]
+        above = [target for _slot, target in _handler_targets(entries) if target >= link]
         if not above:
             return entries
         keep = max(2, (min(above) - link + 3) // 4)
@@ -412,6 +415,19 @@ def _deltas(image: Image, address: int, system: Tuple[int, ...]) -> Tuple[List[i
     return chosen[:MAX_BASES], (start + first, start + last)
 
 
+def _current_counts(image: Image, fit: _Fit) -> Tuple[int, int, float]:
+    """The handler entries of ``fit`` that lie in the image at the current load address, all of them, and the ratio.
+
+    A fit judged at another load address counts its targets there; a
+    :class:`BaseCheck` reports them at the current one.
+    """
+    if not fit.delta:
+        return fit.inside, fit.total, fit.ratio
+    found = _handler_targets(fit.entries)
+    inside = sum(1 for _slot, target in found if image.in_file(target, 2))
+    return inside, len(found), inside / len(found) if found else 0.0
+
+
 def _alternatives(fits: Sequence[_Fit], chosen: _Fit, start: int) -> Tuple[int, ...]:
     return tuple(sorted(start + f.delta for f in fits if f is not chosen and f.rank() == chosen.rank()))[:8]
 
@@ -496,7 +512,9 @@ def _candidates(image: Image, profile: Optional[Profile], tick: Tick) -> Tuple[L
     position is kept after it; any other position must also pass the full
     16-word check, so only plausible tables are held in memory.  After
     :data:`MAX_SURVIVORS` quick-check survivors in one region, the rest of
-    that region is skipped (the other regions are still scanned).
+    that region is skipped (the other regions are still scanned); after
+    :data:`MAX_CANDIDATES` positions that pass the full check in the whole
+    image, the rest of the image is skipped.  Candidates come in address order.
     """
     found: List[_Candidate] = []
     warnings: List[str] = []
@@ -523,6 +541,10 @@ def _candidates(image: Image, profile: Optional[Profile], tick: Tick) -> Tuple[L
                 words = _read_words(image, address)
                 at_reset = address == reset_position
                 if at_reset or _full_rules(words, profile):
+                    if len(found) >= MAX_CANDIDATES:
+                        warnings.append(f"more than {MAX_CANDIDATES} positions pass the vector table checks; the "
+                                        f"image from {address:#x} on was not scanned for vector tables.")
+                        return found, warnings
                     found.append(_Candidate(address, words, at_reset))
         except LimitError as exc:
             warnings.append(f"{exc}; the rest of that region was not scanned for vector tables.")
@@ -551,8 +573,8 @@ def _reference(image: Image, others: Sequence[_Candidate], limit: int, hinted: b
     """
     best: Optional[Tuple[int, int]] = None  # (-distinct targets, address)
     chosen: Optional[_Candidate] = None
-    for index, candidate in enumerate(others):
-        if tick is not None and index % TICK_EVERY == 0:
+    for candidate in others:
+        if tick is not None:
             tick()
         distinct = len({target for _slot, target in _handler_targets(candidate.words)})
         if distinct < STRONG_TARGETS:
@@ -576,7 +598,9 @@ def find_tables(image: Image, irq_hint: Optional[int] = None, profile: Optional[
     elsewhere are judged against the same load address.  Without one, the
     strongest table elsewhere decides.  A table found only by the scan is
     applied when it is strong (see :func:`_strong`), else listed as a
-    candidate.
+    candidate.  Candidates are judged in address order; once
+    :data:`MAX_TABLES` tables are kept, judging stops at the next acceptable
+    one (which only raises the warning), so at most that many tables are built.
     """
     candidates, warnings = _candidates(image, profile, tick)
     spans = _spans(candidates, profile)
@@ -597,36 +621,33 @@ def find_tables(image: Image, irq_hint: Optional[int] = None, profile: Optional[
         if deciding is not None and check_or_none is not None:
             judged[deciding] = check_or_none
     primary_sp = reset_table.sp if reset_table is not None and reset_table.status == APPLY else None
-    accepted: List[VectorTable] = []
+    # The reset position is the start of the first region, so its table comes first in address order.
+    kept: List[VectorTable] = [reset_table] if reset_table is not None and reset_table.status != REJECT else []
     rejected = 0
-    for index, candidate in enumerate(others):
-        if tick is not None and index % TICK_EVERY == 0:
+    for candidate in others:
+        if tick is not None:
             tick()
+        # Only the reset position can be unaligned, so only a scan table can start inside an earlier table.
+        if kept and candidate.address < kept[-1].end:
+            rejected += 1
+            continue
         fit = _fit(image, candidate.address, candidate.words, delta, limit, hinted, cap, profile, spans)
         if not fit.ok or not _reserved_clean(image, candidate.address, candidate.words, delta):
             rejected += 1
             continue
+        if len(kept) >= MAX_TABLES:
+            warnings.append(f"more than {MAX_TABLES} vector tables were found; only the first {MAX_TABLES} are used.")
+            break
         start, _end = _region_bounds(image, candidate.address)
-        check = judged.get(candidate.address) or BaseCheck(start, fit.inside, fit.total, fit.ratio, delta, None, None,
+        inside, total, ratio = _current_counts(image, fit)
+        check = judged.get(candidate.address) or BaseCheck(start, inside, total, ratio, delta, None, None,
                                                            start + delta if delta else None, delta == 0, (), "",
                                                            fit.evidence)
         if delta:
             status = BASE_MISMATCH
         else:
             status = APPLY if _strong(image, candidate.address, fit, primary_sp) else CANDIDATE
-        accepted.append(_build(candidate.address, fit, check, status, ("128-byte aligned scan",)))
-    if reset_table is not None and reset_table.status != REJECT:
-        accepted.append(reset_table)
-    kept: List[VectorTable] = []
-    for table in sorted(accepted, key=lambda t: t.address):
-        # Only the reset position can be unaligned, so only a scan table can start inside an earlier table.
-        if kept and table.address < kept[-1].end:
-            rejected += 1
-            continue
-        kept.append(table)
-    if len(kept) > MAX_TABLES:
-        warnings.append(f"more than {MAX_TABLES} vector tables were found; only the first {MAX_TABLES} are used.")
-        kept = kept[:MAX_TABLES]
+        kept.append(_build(candidate.address, fit, check, status, ("128-byte aligned scan",)))
     usable = [t for t in kept if t.status != CANDIDATE]
     if usable:
         primary = next((t for t in usable if reset is not None and t.address == reset.address), usable[0])
@@ -657,7 +678,8 @@ def table_at(image: Image, address: int, irq_hint: Optional[int] = None, profile
     if not fit.ok:
         return None, fit.problem
     start, _end = _region_bounds(image, address)
-    check = BaseCheck(start, fit.inside, fit.total, fit.ratio, delta, None, None, start + delta if delta else None,
+    inside, total, ratio = _current_counts(image, fit)
+    check = BaseCheck(start, inside, total, ratio, delta, None, None, start + delta if delta else None,
                       delta == 0, (), "", fit.evidence)
     return _build(address, fit, check, APPLY if delta == 0 else BASE_MISMATCH, evidence), ""
 

@@ -313,6 +313,8 @@ class BringUpTask(_Task):
         self.summary = summary
         if summary.cancelled:
             return
+        # Remember the pass 1 names now: if the run stops before the end, the next run still knows they are its own.
+        self._store(plan, bringup.not_decoded(plan, "register writes not decoded yet"), ours)
         if not self.options.decode_stores:
             decoded = bringup.not_decoded(plan, "decoding register writes is turned off (decodeStores)")
         else:
@@ -331,13 +333,18 @@ class BringUpTask(_Task):
             self.summary = summary
             if second.cancelled:
                 return
-        adapter.store_state(self.bv, report.metadata_summary(plan, decoded))
+        self._store(plan, decoded, ours)
         self.decoded = decoded
         adapter.log("info", f"{name}: {len(plan.names) + len(decoded.names)} handlers named, "
                             f"{summary.functions} functions created, {len(plan.blocks) + len(decoded.blocks)} "
                             f"register blocks typed")
         self._report(plan, decoded, summary.rows())
         self.completed = True
+
+    def _store(self, plan: Plan, decoded: Decoded, ours: dict) -> None:
+        """Store the summary in the view, with the names of earlier runs this one did not list but kept."""
+        adapter.store_state(self.bv, adapter.keep_earlier_names(self.bv, report.metadata_summary(plan, decoded), ours,
+                                                                self.notes))
 
 
 class ReportTask(_Task):

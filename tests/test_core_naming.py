@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import dataclasses
 
+from cortexm_bringup.core import naming
+from cortexm_bringup.core.arch import MAX_NAME
+from cortexm_bringup.core.bringup import BringupOptions, analyze
 from cortexm_bringup.core.model import APPLY, Profile
 from cortexm_bringup.core.naming import (Spans, format_slots, plan_names, slot_label, table_symbol,
                                          table_type_name)
-from cortexm_bringup.core.vectors import find_tables
+from cortexm_bringup.core.report import plain
+from cortexm_bringup.core.svd import parse_svd
+from cortexm_bringup.core.vectors import MAX_TABLES, find_tables
 
-from fwgen import FLASH, Firmware, basic_image, standard_table, words
+from fwgen import FLASH, Firmware, back_to_back_tables, basic_image, standard_table, svd_xml, words
 
 V6, V7, V8M = Profile(6, False), Profile(7, True), Profile(8, True)
 
@@ -187,3 +192,58 @@ def test_targets_inside_tables_applied_earlier_get_no_function():
     boot_table, app_table = search.tables
     plan = plan_names([app_table], {}, V7, fw.image(), others=[boot_table])
     assert (app.address, 2, FLASH + 0x10) in plan.outside and boot.address == FLASH
+
+
+class CountingSet(set):
+    """A set that counts membership tests (the probes of the duplicate-name search)."""
+
+    probes = 0
+
+    def __contains__(self, item):
+        CountingSet.probes += 1
+        return super().__contains__(item)
+
+
+def test_long_duplicate_svd_names_keep_every_part_and_are_named_in_linear_time(monkeypatch):
+    long_name = "A" * 128
+    svd = parse_svd(svd_xml("CM4", tuple((long_name, number, "x") for number in range(496)), num_interrupts=496))
+    fw = back_to_back_tables(MAX_TABLES, 496)
+    monkeypatch.setattr(CountingSet, "probes", 0)
+    monkeypatch.setattr(naming, "set", CountingSet, raising=False)
+    ticks = []
+    plan = analyze(fw.image(), svd, BringupOptions(map_core_peripherals=False), tick=lambda: ticks.append(1))
+    assert len(plan.tables) == MAX_TABLES and all(t.status == APPLY for t in plan.tables)
+    names = [n.name for n in plan.names]
+    assert len(names) == MAX_TABLES * 506 and len(set(names)) == len(names)
+    for handler in plan.names:
+        assert len(handler.name) <= MAX_NAME and plain(handler.name, MAX_NAME) == handler.name
+        if min(handler.slots) >= 16:
+            suffix = "" if handler.table == FLASH else f"_{handler.table:08x}"
+            assert handler.name.startswith("A" * 64) and f"_IRQHandler{suffix}" in handler.name, handler.name
+    for layout in plan.layouts:
+        fields = [f.name for f in layout.fields]
+        assert len(set(fields)) == len(fields) == 512 and max(len(f) for f in fields) <= MAX_NAME
+    # each name and field is found free after a bounded number of probes (no search from _2 on every time)
+    assert CountingSet.probes <= 4 * (len(names) + MAX_TABLES * 512)
+    assert len(ticks) >= len(names) // naming.NAME_POLL
+
+
+def test_names_fit_the_limit_with_their_table_and_duplicate_suffixes():
+    fw = Firmware(FLASH, 0x10000)
+    standard_table(fw, 0, irqs=3, unique_irqs=(0, 1, 2))
+    app = standard_table(fw, 0x8000, irqs=3, unique_irqs=(0, 1, 2))
+    search = find_tables(fw.image())
+    svd = {0: "B" * 200, 1: "B" * 200, 2: "1" + "-" * 10}
+    plan = plan_names(search.tables, svd, V7, fw.image())
+    names = {n.target: n.name for n in plan.names}
+    stem = "B" * (MAX_NAME - naming.DEDUPE_RESERVE - len("_IRQHandler_08008000"))
+    assert names[app.targets[16]] == stem + "_IRQHandler_08008000"
+    assert names[app.targets[17]] == stem + "_IRQHandler_08008000_2"
+    assert names[app.targets[18]] == "_1_IRQHandler_08008000"
+    assert all(len(name) <= MAX_NAME for name in names.values())
+    fields = [f.name for f in plan.layouts[0].fields]
+    assert fields[16] == "B" * (MAX_NAME - naming.DEDUPE_RESERVE) and fields[17] == fields[16] + "_2"
+    used = {"X", "X_2", "X_3"}
+    following = {}
+    assert [naming._unique("X", used, following) for _ in range(3)] == ["X_4", "X_5", "X_6"]
+    assert following == {"X": 7} and naming._unique("Y", used, following) == "Y"

@@ -278,9 +278,40 @@ def test_no_invisible_or_bidi_characters_in_sources(path):
     assert not [(i, hex(ord(c))) for i, c in enumerate(text) if unicodedata.category(c) == "Cf"]
 
 
+#: Directories of local tools' output (caches, virtual environments, build and coverage output), never repository
+#: content; every dot-directory except .github is left out as well (.git, .venv, .tox, .mypy_cache, ...).
+LOCAL_DIRECTORIES = ("__pycache__", "htmlcov", "venv", "build", "dist")
+
+
+def _repository_directory(name: str) -> bool:
+    if name.startswith("."):
+        return name == ".github"
+    return name not in LOCAL_DIRECTORIES and not name.endswith(".egg-info")
+
+
+def _repository_walk(root: str = ROOT):
+    """``(directory, file names)`` of the repository content under ``root``, without local tools' output."""
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = sorted(name for name in subdirectories if _repository_directory(name))
+        yield directory, sorted(files)
+
+
+def test_the_repository_walk_skips_local_output_only(tmp_path):
+    for name in (".github/workflows/ci.yml", "README.md", "pkg/core/a.py", "htmlcov/.gitignore", ".venv/x.py",
+                 "venv/y.py", "build/b.py", "dist/d.py", "pkg.egg-info/PKG-INFO", ".tox/t.py", ".nox/n.py",
+                 ".mypy_cache/m.json", ".ruff_cache/r.json", ".git/config", ".pytest_cache/p.md",
+                 "pkg/__pycache__/a.py"):
+        path = tmp_path.joinpath(*name.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x\r\n")
+    found = sorted(os.path.relpath(os.path.join(directory, name), tmp_path).replace(os.sep, "/")
+                   for directory, files in _repository_walk(str(tmp_path)) for name in files)
+    assert found == [".github/workflows/ci.yml", "README.md", "pkg/core/a.py"]
+
+
 def test_text_files_are_utf8_lf_without_bom():
-    for directory, subdirectories, files in os.walk(ROOT):
-        subdirectories[:] = [name for name in subdirectories if name not in ("__pycache__", ".pytest_cache", ".git")]
+    checked = 0
+    for directory, files in _repository_walk():
         for name in files:
             if name.endswith((".py", ".md", ".json", ".toml", ".yml")) or \
                     name in ("LICENSE", ".gitignore", ".gitattributes"):
@@ -289,6 +320,8 @@ def test_text_files_are_utf8_lf_without_bom():
                 assert not raw.startswith(b"\xef\xbb\xbf"), name
                 assert b"\r" not in raw, f"{name} has CR line endings"
                 raw.decode("utf-8")
+                checked += 1
+    assert checked >= 40
 
 
 DATA_DIR = os.path.join(ROOT, "tests", "data")
@@ -441,8 +474,7 @@ DASHES = (chr(0x2014), chr(0x2013))
 
 def test_no_em_or_en_dashes_in_shipped_text():
     checked = 0
-    for directory, subdirectories, files in os.walk(ROOT):
-        subdirectories[:] = [name for name in subdirectories if name not in ("__pycache__", ".pytest_cache", ".git")]
+    for directory, files in _repository_walk():
         for name in files:
             if name.endswith((".py", ".md", ".json", ".toml", ".yml")) or name in ("LICENSE", ".gitignore"):
                 with open(os.path.join(directory, name), encoding="utf-8") as handle:

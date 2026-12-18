@@ -6,7 +6,11 @@ the targets several slots share, the one with the most slots is
 ``Default_Handler`` and the others are named after their lowest slot.
 External interrupts take ``<NAME>_IRQHandler`` from an SVD, else
 ``IRQ<n>_Handler``.  Tables other than the primary one add ``_<address>``.
-The first table that names a target wins.
+The first table that names a target wins; a name given twice gets ``_<n>``.
+
+Every name fits :data:`~.arch.MAX_NAME` characters: only the stem (the SVD
+or slot part) is cut, so the ``_IRQHandler``, table and ``_<n>`` parts are
+always kept.
 """
 
 from __future__ import annotations
@@ -15,17 +19,23 @@ import bisect
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from .arch import (COMMENT_PREFIX, RESERVED_SLOTS, handler_name, irq_field, irq_handler_name, sanitize_name,
-                   slot_field, slot_valid)
+from .arch import (COMMENT_PREFIX, MAX_NAME, RESERVED_SLOTS, handler_name, irq_field, sanitize_name, slot_field,
+                   slot_valid)
 from .model import APPLY, DataNote, Field, FunctionLabel, HandlerName, Image, Profile, TableLayout, VectorTable
 from .vectors import classify_slot7, odd_handler
 
-__all__ = ["NamePlan", "Spans", "format_slots", "plan_names", "slot_label", "table_symbol", "table_type_name"]
+__all__ = ["DEDUPE_RESERVE", "NamePlan", "Spans", "format_slots", "plan_names", "slot_label", "table_symbol",
+           "table_type_name"]
 
 #: Slots listed in one comment before the rest are counted.
 MAX_LISTED_SLOTS = 24
 #: Tables named between two cancellation polls.
 TABLE_POLL = 4
+#: Names (handlers and structure fields) planned between two cancellation polls.
+NAME_POLL = 256
+#: Characters every planned name leaves free for the ``_<n>`` that tells duplicates apart (``_`` and 7 digits;
+#: one run plans far fewer than 10 million names).
+DEDUPE_RESERVE = 8
 
 Tick = Optional[Callable[[], None]]
 
@@ -84,10 +94,17 @@ def format_slots(slots: Sequence[int], svd_names: Dict[int, str], profile: Optio
     return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
 
 
-def _slot_name(slot: int, svd_names: Dict[int, str]) -> str:
+def _fit_name(stem: str, tail: str = "") -> str:
+    """``stem`` as an identifier cut so that it, ``tail`` and a ``_<n>`` suffix fit :data:`~.arch.MAX_NAME`."""
+    return sanitize_name(stem, max(1, MAX_NAME - DEDUPE_RESERVE - len(tail))) + tail
+
+
+def _slot_parts(slot: int, svd_names: Dict[int, str]) -> Tuple[str, str]:
+    """The stem and the fixed tail of the handler name of ``slot`` (``USART1`` and ``_IRQHandler``)."""
     if slot >= 16:
-        return irq_handler_name(slot - 16, svd_names.get(slot - 16))
-    return str(handler_name(slot))
+        svd_name = svd_names.get(slot - 16)
+        return (svd_name, "_IRQHandler") if svd_name else (f"IRQ{slot - 16}", "_Handler")
+    return str(handler_name(slot)), ""
 
 
 def _named_slots(table: VectorTable, profile: Profile) -> Iterable[Tuple[int, int]]:
@@ -103,23 +120,39 @@ def _named_slots(table: VectorTable, profile: Profile) -> Iterable[Tuple[int, in
         yield slot, word
 
 
-def _unique(name: str, used: Set[str]) -> str:
+def _unique(name: str, used: Set[str], following: Dict[str, int]) -> str:
+    """``name``, else ``<name>_<n>`` with the lowest ``n`` >= 2 not in ``used``; the result joins ``used``.
+
+    ``following`` keeps, per name, the ``n`` to try next: every lower one is
+    already in ``used`` (which only grows), so each call is amortized O(1)
+    instead of probing from 2 again.
+    """
     if name not in used:
         used.add(name)
         return name
-    index = 2
+    index = following.get(name, 2)
     while f"{name}_{index}" in used:
         index += 1
-    used.add(f"{name}_{index}")
-    return f"{name}_{index}"
+    following[name] = index + 1
+    unique = f"{name}_{index}"
+    used.add(unique)
+    return unique
 
 
-def _layout(table: VectorTable, profile: Profile, svd_names: Dict[int, str], image: Image) -> TableLayout:
+def _poll(tick: Tick, count: int) -> None:
+    if tick is not None and count % NAME_POLL == 0:
+        tick()
+
+
+def _layout(table: VectorTable, profile: Profile, svd_names: Dict[int, str], image: Image, tick: Tick = None
+            ) -> TableLayout:
     used: Set[str] = set()
+    following: Dict[str, int] = {}
     fields = []
     for slot in range(len(table.entries)):
-        name = _unique(sanitize_name(slot_label(slot, svd_names, profile, table.lpc_checksum)) or f"slot{slot}", used)
-        fields.append(Field(name, 4 * slot))
+        _poll(tick, slot + 1)
+        label = _fit_name(slot_label(slot, svd_names, profile, table.lpc_checksum)) or f"slot{slot}"
+        fields.append(Field(_unique(label, used, following), 4 * slot))
     refs = []
     slot7 = classify_slot7(table.entries)
     for slot, word in enumerate(table.entries):
@@ -151,6 +184,7 @@ def plan_names(tables: Sequence[VectorTable], svd_names: Dict[int, str], profile
     spans = Spans(t for t in tuple(tables) + tuple(others) if t.status == APPLY)
     named: Set[int] = set(taken)
     used: Set[str] = set(used_names)
+    following: Dict[str, int] = {}
     names: List[HandlerName] = []
     functions: List[FunctionLabel] = []
     outside: List[Tuple[int, int, int]] = []
@@ -159,7 +193,7 @@ def plan_names(tables: Sequence[VectorTable], svd_names: Dict[int, str], profile
     for index, table in enumerate(applied):
         if tick is not None and index % TABLE_POLL == 0:
             tick()
-        layouts.append(_layout(table, profile, svd_names, image))
+        layouts.append(_layout(table, profile, svd_names, image, tick))
         notes.append(DataNote(table.address, _table_note(table, profile)))
         groups: Dict[int, List[int]] = {}
         for slot, word in _named_slots(table, profile):
@@ -172,17 +206,18 @@ def plan_names(tables: Sequence[VectorTable], svd_names: Dict[int, str], profile
         shared = sorted((t for t, slots in groups.items() if len(slots) > 1 and 1 not in slots),
                         key=lambda t: (-len(groups[t]), t))
         default = shared[0] if shared else None
-        for target in sorted(groups):
+        for count, target in enumerate(sorted(groups), 1):
+            _poll(tick, count)
             slots = groups[target]
             if target in named:
                 continue
             if 1 in slots:
-                base = "Reset_Handler"
+                stem, tail = "Reset_Handler", ""
             elif target == default:
-                base = "Default_Handler"
+                stem, tail = "Default_Handler", ""
             else:
-                base = _slot_name(slots[0], svd_names)
-            name = _unique(sanitize_name(base + suffix) or f"handler_{target:08x}", used)
+                stem, tail = _slot_parts(slots[0], svd_names)
+            name = _unique(_fit_name(stem, tail + suffix) or f"handler_{target:08x}", used, following)
             named.add(target)
             names.append(HandlerName(target, name, tuple(slots), table.address))
             functions.append(FunctionLabel(target, name))

@@ -453,3 +453,105 @@ def test_a_valid_table_starting_inside_the_unaligned_reset_table_is_dropped():
     assert inner is not None and inner.status == APPLY
     search = find_tables(fw.image())
     assert [t.address for t in search.tables] == [0x08000064] and search.rejected == 1
+
+
+# --------------------------------------------------------------------------- bounded work, reserved words, base checks
+
+
+def table_regions(regions=3, per_region=40, stride=0x100000):
+    """Regions full of back-to-back 128-byte tables (16 system entries, 16 interrupts) with their code after them."""
+    found = []
+    addresses = []
+    for index in range(regions):
+        fw = Firmware(FLASH + index * stride, 0x2000)
+        code = per_region * 128
+        for number in range(per_region):
+            addresses.append(standard_table(fw, number * 128, code + number * 52, irqs=16).address)
+        found.append(Region(fw.base, fw.bytes()))
+    return Image(found), addresses
+
+
+def counting(monkeypatch, name, calls, ticks=None):
+    """Wrap ``vectors.<name>`` so each call is recorded (with the ticks seen so far, when ``ticks`` is given)."""
+    real = getattr(vectors, name)
+
+    def wrapper(*args, **kwargs):
+        calls.append(len(ticks) if ticks is not None else 1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(vectors, name, wrapper)
+
+
+def test_tables_past_the_limit_are_never_built(monkeypatch):
+    image, addresses = table_regions()
+    fits, builds = [], []
+    counting(monkeypatch, "_fit", fits)
+    counting(monkeypatch, "_build", builds)
+    search = find_tables(image)
+    assert [t.address for t in search.tables] == addresses[:vectors.MAX_TABLES]
+    assert all(t.status == APPLY for t in search.tables) and search.primary.address == FLASH
+    assert search.warnings == (f"more than {vectors.MAX_TABLES} vector tables were found; only the first "
+                               f"{vectors.MAX_TABLES} are used.",)
+    # the reset table's load address check, then one judgement per scan table up to the first one past the limit
+    assert len(builds) == vectors.MAX_TABLES and len(fits) <= vectors.MAX_BASES + 1 + vectors.MAX_TABLES
+
+
+def test_candidates_are_capped_across_regions(monkeypatch):
+    image, addresses = table_regions()
+    monkeypatch.setattr(vectors, "MAX_CANDIDATES", 50)
+    fits = []
+    counting(monkeypatch, "_fit", fits)
+    search = find_tables(image)
+    assert [t.address for t in search.tables] == addresses[:50]
+    assert search.warnings == (f"more than 50 positions pass the vector table checks; the image from "
+                               f"{addresses[50]:#x} on was not scanned for vector tables.",)
+    assert len(fits) <= vectors.MAX_BASES + 1 + 50
+
+
+def test_every_judged_table_polls_for_cancellation(monkeypatch):
+    image, _addresses = table_regions(regions=2, per_region=20)
+    ticks, fits, builds = [], [], []
+    counting(monkeypatch, "_fit", fits, ticks)
+    counting(monkeypatch, "_build", builds, ticks)
+    search = find_tables(image, tick=lambda: ticks.append(1))
+    assert len(search.tables) == 40 and len(builds) == 40
+    judged = fits[-39:]  # after the reset table: one judgement per scan table, each after its own poll
+    assert all(later > earlier for earlier, later in zip(judged, judged[1:])) and judged[0] > builds[0]
+    without_reset = Image([Region(FLASH - 0x80, b"\xff" * 0x80 + bytes(image.regions[0].data))])
+    ticks.clear()
+    search = find_tables(without_reset, tick=lambda: ticks.append(1))
+    assert len(search.tables) == 20 and search.primary.address == FLASH
+    assert len(ticks) >= 2 * 20  # the search for the deciding table and the judging loop poll on every candidate
+
+
+def test_odd_vendor_words_in_reserved_entries_never_shorten_the_table():
+    tables = {}
+    for image_type in (0x4, 0x5):  # an NXP image type in entry 9; 0x5 is odd like a handler address
+        fw = Firmware(0x0, 0x4000)
+        table = standard_table(fw, 0, irqs=8)
+        fw.word(4 * 9, image_type)
+        fw.put(table.targets[1], words(0x00000101))  # Reset_Handler starts with LSLS r1, r0, #4; MOVS r0, r0
+        tables[image_type] = find_tables(fw.image()).primary
+    for found in tables.values():
+        assert found.status == APPLY and len(found.entries) == 24 and found.irq_count == 8
+    assert tables[0x5].stop_reason == tables[0x4].stop_reason
+    assert vectors._trim((0x20001000, 0x41, 0x43, 0x45, 0, 0, 0, 0, 0, 0x5) + (0x47,) * 6, 0, 0) == \
+        (0x20001000, 0x41, 0x43, 0x45, 0, 0, 0, 0, 0, 0x5) + (0x47,) * 6
+
+
+def test_base_checks_of_other_tables_count_at_the_current_load_address():
+    fw = Firmware(FLASH, 0x10000)
+    standard_table(fw, 0, irqs=4, base=0x08010000)
+    standard_table(fw, 0x8000, irqs=20, base=0x08010000)
+    search = find_tables(fw.image())
+    deciding, other = search.tables
+    assert (deciding.status, other.status) == (BASE_MISMATCH, BASE_MISMATCH)
+    for table in (deciding, other):
+        check = table.base_check
+        assert check.current_base == FLASH and check.suggested_base == 0x08010000
+        assert check.in_image == 0 and check.ratio == 0.0 and check.total > 0
+    assert other.base_check.total == 30 and other.base_check.evidence > 0  # the evidence is the suggested address's
+    far = Firmware(FLASH, 0x400)
+    far.table(0, [0x20001000] + [0x00000101] * 15)
+    shifted, _reason = table_at(far.image(), FLASH, delta=-FLASH)
+    assert shifted.base_check.in_image == 0 and shifted.base_check.total == 11
