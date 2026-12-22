@@ -21,7 +21,8 @@ def test_a_valid_device():
 
 
 @pytest.mark.parametrize("cpu, profile", [("CM0PLUS", "armv6-m"), ("CM7", "armv7-m"), ("CM23", "armv8-m.base"),
-                                          ("CM33", "armv8-m.main"), ("CM85", "armv8-m.main")])
+                                          ("CM33", "armv8-m.main"), ("CM85", "armv8-m.main"),
+                                          ("CM52", "armv8-m.main"), ("SMC1", "armv8-m.main")])
 def test_cpu_to_profile(cpu, profile):
     assert parse_svd(svd_xml(cpu)).profile_hint == profile
 
@@ -197,3 +198,9 @@ def test_the_element_cap_fits_real_files_and_no_more():
     assert svd.MAX_ELEMENTS * 32 >= svd.MAX_INPUT and svd.MAX_ELEMENTS <= svd.MAX_INPUT // 32
     assert svd.MAX_NAMES <= 4096 and svd.CHUNK <= svd.MAX_RUN
 
+
+
+def test_newer_cmsis_cpu_names_are_known():
+    for cpu in ("CM52", "SMC1", "smc1"):
+        info = parse_svd(svd_xml(cpu))
+        assert info.profile_hint == "armv8-m.main" and info.warnings == ()

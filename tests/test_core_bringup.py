@@ -286,3 +286,15 @@ def test_the_armv6_hint_needs_a_small_baseline_table():
     large, _table = basic_image(irqs=40, mainline=False)
     plan = analyze(large.image())
     assert plan.profile.source == "default" and not any("ARMv6-M" in note for note in plan.profile_notes)
+
+
+def test_bitband_is_not_annotated_on_a_cortex_m7_svd():
+    fw, _table = basic_image(irqs=2)
+    image = fw.image()
+    refs = [(FLASH + 0x400, FLASH + 0x410, 0x22000084), (FLASH + 0x400, FLASH + 0x414, 0x42000002)]
+    cm7 = analyze(image, parse_svd(svd_xml("CM7")))
+    decoded = finish(cm7, image, (), refs)
+    assert decoded.profile.name == "armv7-m" and decoded.bitband == () and decoded.bitband_skipped == 2
+    assert not any("bit-band alias" in n.line for n in decoded.site_notes)
+    cm4 = analyze(image, parse_svd(svd_xml("CM4")))
+    assert len(finish(cm4, image, (), refs).bitband) == 2

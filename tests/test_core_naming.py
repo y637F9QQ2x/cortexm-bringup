@@ -6,7 +6,7 @@ from cortexm_bringup.core import naming
 from cortexm_bringup.core.arch import MAX_NAME
 from cortexm_bringup.core.bringup import BringupOptions, analyze
 from cortexm_bringup.core.model import APPLY, Profile
-from cortexm_bringup.core.naming import (Spans, format_slots, plan_names, slot_label, table_symbol,
+from cortexm_bringup.core.naming import (Spans, format_slots, generated_name, plan_names, slot_label, table_symbol,
                                          table_type_name)
 from cortexm_bringup.core.report import plain
 from cortexm_bringup.core.svd import parse_svd
@@ -247,3 +247,11 @@ def test_names_fit_the_limit_with_their_table_and_duplicate_suffixes():
     following = {}
     assert [naming._unique("X", used, following) for _ in range(3)] == ["X_4", "X_5", "X_6"]
     assert following == {"X": 7} and naming._unique("Y", used, following) == "Y"
+
+
+def test_generated_names_are_analysis_placeholders_only():
+    for name in ("sub_8000058", "data_20000000", "j_sub_80001A0", "jump_table_8000100", "byte_8000", "_start"):
+        assert generated_name(name), name
+    for name in ("Reset_Handler", "USART1_IRQHandler", "Default_Handler", "g_pfnVectors", "sub_", "sub_xyz",
+                 "my_sub_8000", "sub_8000_x", "_start2", "", None, 0x8000):
+        assert not generated_name(name), name

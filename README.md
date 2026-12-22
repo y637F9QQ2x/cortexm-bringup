@@ -132,8 +132,8 @@ come from the `Cortex-M Bring-up` logger.
   bit it selects.
 - **Profile.** The `profile` setting wins; with `auto` the SVD `<cpu>` decides
   (CM0, CM0PLUS, CM1, SC000: ARMv6-M; CM3, SC300, CM4, CM7: ARMv7-M; CM23:
-  ARMv8-M Baseline; CM33, CM35P, CM55, CM85: ARMv8-M Mainline), else evidence
-  in the image (SG veneers or SAU, MAIR or non-secure alias writes mean
+  ARMv8-M Baseline; CM33, CM35P, CM52, CM55, CM85, SMC1: ARMv8-M Mainline),
+  else evidence in the image (SG veneers or SAU, MAIR or non-secure alias writes mean
   ARMv8-M; MemManage, BusFault, UsageFault or DebugMonitor entries mean a
   Mainline profile), else ARMv7-M. A primary table without those entries and
   with at most 32 interrupts adds a note that the image may be ARMv6-M or
@@ -180,7 +180,9 @@ Notes:
   command stops waiting (the analysis itself goes on), keeps pass 1 (Undo
   reverts it) and skips pass 2.
 - Running a command again is safe: existing segments are kept, user names
-  are never replaced (the plugin updates only names it gave itself, for
+  and names a loader gave (for example the symbols of an ELF file) are never
+  replaced, only Binary Ninja's placeholder names such as `sub_<address>`
+  (the plugin updates only names it gave itself, for
   example when an SVD adds interrupt names; it remembers them as soon as
   pass 1 is applied, so this holds after a run that stopped later too), data
   typed differently by the user is left alone, and only `[cortexm]` comment
@@ -264,7 +266,9 @@ model = next(m for n, m in sys.modules.items() if n.endswith("cortexm_bringup.co
   large images (the progress shows it; Cancel works).
 - Bit-band accesses are annotated for the ARMv7-M profile only, from
   constant addresses in the MLIL; some ARMv7-M cores (the Cortex-M7) have no
-  bit-band regions.
+  bit-band regions. With an SVD whose `<cpu>` is `CM7` they are not
+  annotated and the report says why; without such an SVD the plugin cannot
+  tell a Cortex-M7 from another ARMv7-M core.
 - SG veneers are found by their byte pattern. Binary Ninja 6.0's Thumb-2
   disassembler shows the SG encoding as an `LDRD` (literal), so the veneer
   is a label, not a function.

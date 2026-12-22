@@ -869,3 +869,19 @@ def test_earlier_names_the_view_still_shows_are_kept_in_the_summary(monkeypatch)
 def test_the_stored_handler_cap_is_every_name_one_run_can_give():
     # MAX_TABLES tables (VTOR tables included) of at most 16 system entries and MAX_IRQS interrupts each
     assert adapter.MAX_HANDLERS == report.MAX_HANDLERS == MAX_TABLES * (16 + MAX_IRQS) == 32768
+
+
+def test_loader_auto_names_are_kept_and_placeholders_replaced():
+    fw, table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    view.define_auto_symbol(bn.auto_symbol(bn.SymbolType.FunctionSymbol, table.targets[1], "Reset_Handler"))
+    view.define_auto_symbol(bn.auto_symbol(bn.SymbolType.FunctionSymbol, table.targets[2], "USART1_IRQHandler"))
+    view.define_auto_symbol(bn.auto_symbol(bn.SymbolType.FunctionSymbol, table.targets[3], "sub_8000060"))
+    view.define_auto_symbol(bn.auto_symbol(bn.SymbolType.DataSymbol, FLASH, "g_pfnVectors"))
+    _image, plan = plan_for(view)
+    summary = adapter.apply_pass1(view, plan)
+    assert view.get_symbol_at(table.targets[1]).name == "Reset_Handler"
+    assert view.get_symbol_at(table.targets[2]).name == "USART1_IRQHandler"
+    assert view.get_symbol_at(table.targets[3]).name != "sub_8000060"
+    assert view.get_symbol_at(FLASH).name == "g_pfnVectors" and view.get_data_var_at(FLASH) is not None
+    assert summary.names_kept >= 2

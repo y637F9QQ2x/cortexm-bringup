@@ -16,6 +16,7 @@ always kept.
 from __future__ import annotations
 
 import bisect
+import re
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -24,8 +25,8 @@ from .arch import (COMMENT_PREFIX, MAX_NAME, RESERVED_SLOTS, handler_name, irq_f
 from .model import APPLY, DataNote, Field, FunctionLabel, HandlerName, Image, Profile, TableLayout, VectorTable
 from .vectors import classify_slot7, odd_handler
 
-__all__ = ["DEDUPE_RESERVE", "NamePlan", "Spans", "format_slots", "plan_names", "slot_label", "table_symbol",
-           "table_type_name"]
+__all__ = ["DEDUPE_RESERVE", "NamePlan", "Spans", "format_slots", "generated_name", "plan_names", "slot_label",
+           "table_symbol", "table_type_name"]
 
 #: Slots listed in one comment before the rest are counted.
 MAX_LISTED_SLOTS = 24
@@ -38,6 +39,19 @@ NAME_POLL = 256
 DEDUPE_RESERVE = 8
 
 Tick = Optional[Callable[[], None]]
+
+#: Placeholder names that Binary Ninja's analysis (not a loader or a user) gives: ``sub_<hex>``, ``data_<hex>``,
+#: ``j_sub_<hex>`` and the like, and ``_start`` at a view's entry point.
+_GENERATED = re.compile(r"(?:j_)?(?:sub|data|byte|word|dword|qword|jump_table|loc|lab|unk|off)_[0-9A-Fa-f]+|_start")
+
+
+def generated_name(name: object) -> bool:
+    """Whether an auto symbol's ``name`` is a placeholder the plugin may replace.
+
+    Any other auto name comes from a loader (an ELF symbol table, for
+    example ``Reset_Handler`` or ``USART1_IRQHandler``) and is kept.
+    """
+    return isinstance(name, str) and _GENERATED.fullmatch(name) is not None
 
 
 class Spans:

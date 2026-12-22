@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .arch import COMMENT_PREFIX, MAX_IRQS, region_name
+from .arch import COMMENT_PREFIX, MAX_IRQS, bitband_absent_reason, bitband_applies, region_name
 from .model import APPLY, BASE_MISMATCH, CANDIDATE, Decoded, Plan, VectorTable
 from .naming import Spans, format_slots
 from .programming import size_text
@@ -103,6 +103,10 @@ def _cap_lines(lines: Sequence[str]) -> Tuple[str, ...]:
     return lines[:MAX_ROWS] + (f"and {len(lines) - MAX_ROWS} more lines",)
 
 
+def _svd_cpu(plan: Plan) -> Optional[str]:
+    return plan.svd.cpu_name if plan.svd is not None else None
+
+
 def _all_tables(plan: Plan, decoded: Decoded) -> Tuple[VectorTable, ...]:
     """Pass-1 and pass-2 tables; a pass-1 candidate that a VTOR write applied in pass 2 is listed once (as applied)."""
     promoted = {t.address for t in decoded.tables}
@@ -152,7 +156,7 @@ def _summary(plan: Plan, decoded: Decoded, notes: Sequence[str]) -> Tuple[str, .
                      f"{len(decoded.unresolved)} unresolved.")
         if decoded.bitband_skipped:
             lines.append(f"Bit-band: {decoded.bitband_skipped} accesses to the alias windows were not decoded "
-                         f"({profile.name} has no bit-band regions).")
+                         f"({bitband_absent_reason(profile, _svd_cpu(plan))}).")
         else:
             lines.append(f"Bit-band accesses annotated: {len(decoded.bitband)}.")
     else:
@@ -310,9 +314,14 @@ def _sections(plan: Plan, decoded: Decoded, applied: Sequence[Tuple[str, str]], 
         sections.append(("SG veneers", nsc, ("Address", "Target", "Kind", "In an SAU NSC region"),
                          _veneer_rows(plan, decoded)))
     if decoded.bitband or decoded.bitband_skipped:
-        lines = (f"{decoded.bitband_skipped} accesses were not decoded on {decoded.profile.name}.",) \
-            if decoded.bitband_skipped else ()
-        sections.append(("Bit-band", lines, ("Site", "Function", "Alias", "Word", "Bit", "Window", "Note"),
+        if decoded.bitband_skipped and bitband_applies(decoded.profile):  # the profile has them, the core does not
+            lines = [f"{decoded.bitband_skipped} accesses were not decoded: "
+                     f"{bitband_absent_reason(decoded.profile, _svd_cpu(plan))}."]
+        elif decoded.bitband_skipped:
+            lines = [f"{decoded.bitband_skipped} accesses were not decoded on {decoded.profile.name}."]
+        else:
+            lines = []
+        sections.append(("Bit-band", tuple(lines), ("Site", "Function", "Alias", "Word", "Bit", "Window", "Note"),
                          tuple((_hex(a.site), _hex(a.function), _hex(a.alias), _hex(a.word), str(a.bit), a.window,
                                 a.note or "-") for a in decoded.bitband)))
     if decoded.unresolved:

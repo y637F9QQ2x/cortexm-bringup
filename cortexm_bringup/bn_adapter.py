@@ -15,6 +15,7 @@ from .core import scs
 from .core.errors import POLL_INTERVAL, AnalysisCancelled
 from .core.bringup import MAX_BITBAND_REFS
 from .core.memmap import ALIAS_WINDOWS
+from .core.naming import generated_name
 from .core.model import (DataNote, Decoded, Existing, Field, FunctionLabel, Image, MemoryPage, Plan, Region,
                          ScsBlock, Segment, SiteNote, StoreEvent, TableLayout)
 from .core.programming import MAX_EVENTS, bank_of
@@ -567,11 +568,22 @@ class _Writer:
             self.error(f"could not add the segment {page.section} at {page.start:#x}: {exc}")
 
     # -- names
+    def replaceable(self, address: int, existing: Any) -> bool:
+        """Whether the plugin may rename the symbol ``existing`` at ``address``.
+
+        It may rename a name it gave itself and an analysis placeholder
+        (``sub_<hex>``, see :func:`~.core.naming.generated_name`); a user's name
+        and a loader's auto name (an ELF's ``Reset_Handler``) are kept.
+        """
+        if self.ours.get(address) == existing.name:
+            return True
+        return bool(getattr(existing, "auto", False)) and generated_name(existing.name)
+
     def symbol(self, address: int, name: str, kind) -> None:
         name = plain(name, 128)
         try:
             existing = self.bv.get_symbol_at(address)
-            if existing is not None and not getattr(existing, "auto", False) and self.ours.get(address) != existing.name:
+            if existing is not None and not self.replaceable(address, existing):
                 if existing.name != name:
                     self.summary.names_kept += 1
                 return
@@ -730,8 +742,7 @@ class _Writer:
                     self.summary.names_kept += 1
                     return  # the user typed this data differently
             named = self.bv.get_symbol_at(address)
-            keep = named is not None and not getattr(named, "auto", False) and named.name != symbol and \
-                self.ours.get(address) != named.name
+            keep = named is not None and named.name != symbol and not self.replaceable(address, named)
             self.bv.define_user_data_var(address, type_obj, None if keep else symbol)
             self.summary.data_vars += 1
             if keep:

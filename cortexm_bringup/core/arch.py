@@ -14,7 +14,8 @@ from .model import Evidence, Profile
 
 __all__ = [
     "COMMENT_PREFIX", "CPU_PROFILES", "HANDLER_NAMES", "IRQ_CAPS", "MAINLINE_SLOTS", "MAX_IRQS", "MAX_NAME", "MEMORY_MAP",
-    "PROFILE_SETTINGS", "RESERVED_SLOTS", "SLOT_FIELDS", "align_up", "bitband_applies", "cpu_profile",
+    "NO_BITBAND_CPUS", "PROFILE_SETTINGS", "RESERVED_SLOTS", "SLOT_FIELDS", "align_up", "bitband_applies",
+    "bitband_absent_reason", "cpu_key", "cpu_profile",
     "handler_name", "irq_cap", "irq_field", "irq_handler_name", "pmsa", "profile_named", "profile_notes",
     "region_name", "resolve_profile", "sanitize_name", "slot_field", "slot_valid",
 ]
@@ -56,8 +57,10 @@ CPU_PROFILES = (
     ("CM3", "armv7-m"), ("SC300", "armv7-m"), ("CM4", "armv7-m"), ("CM7", "armv7-m"),
     ("CM23", "armv8-m.base"), ("ARMV8MBL", "armv8-m.base"),
     ("CM33", "armv8-m.main"), ("CM35P", "armv8-m.main"), ("CM55", "armv8-m.main"), ("CM85", "armv8-m.main"),
-    ("ARMV8MML", "armv8-m.main"), ("ARMV81MML", "armv8-m.main"),
+    ("ARMV8MML", "armv8-m.main"), ("ARMV81MML", "armv8-m.main"), ("CM52", "armv8-m.main"), ("SMC1", "armv8-m.main"),
 )
+#: CMSIS-SVD ``<cpu><name>`` values of ARMv7-M cores that implement no bit-band regions (the Cortex-M7).
+NO_BITBAND_CPUS = ("CM7",)
 _PROFILE_PARTS = (("armv6-m", 6, False), ("armv7-m", 7, True), ("armv8-m.base", 8, False), ("armv8-m.main", 8, True))
 _NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 
@@ -115,11 +118,16 @@ def profile_named(name: str, source: str) -> Profile:
     raise ValueError(f"unknown profile {name!r}")
 
 
+def cpu_key(cpu_name: Optional[str]) -> str:
+    """An SVD ``<cpu><name>`` without white space, in upper case (``""`` for none)."""
+    return "".join(cpu_name.split()).upper() if cpu_name else ""
+
+
 def cpu_profile(cpu_name: Optional[str]) -> Optional[str]:
     """The profile an SVD ``<cpu><name>`` implies (``None`` when it names no M-profile core)."""
-    if not cpu_name:
+    key = cpu_key(cpu_name)
+    if not key:
         return None
-    key = "".join(cpu_name.split()).upper()
     return next((profile for name, profile in CPU_PROFILES if name == key), None)
 
 
@@ -161,9 +169,20 @@ def pmsa(profile: Profile) -> str:
     return "v8" if profile.version == 8 else "v7"
 
 
-def bitband_applies(profile: Profile) -> bool:
-    """Bit-band alias regions are an ARMv7-M feature (ARMv6-M and ARMv8-M have none)."""
-    return profile.version == 7
+def bitband_applies(profile: Profile, cpu_name: Optional[str] = None) -> bool:
+    """Bit-band alias regions are an ARMv7-M feature (ARMv6-M and ARMv8-M have none).
+
+    ``cpu_name`` is the SVD ``<cpu><name>``: an ARMv7-M core without bit-band
+    regions (the Cortex-M7, :data:`NO_BITBAND_CPUS`) has none either.
+    """
+    return profile.version == 7 and cpu_key(cpu_name) not in NO_BITBAND_CPUS
+
+
+def bitband_absent_reason(profile: Profile, cpu_name: Optional[str] = None) -> str:
+    """Why bit-band accesses are not decoded on ``profile`` (and the SVD ``<cpu>`` ``cpu_name``)."""
+    if profile.version == 7 and cpu_key(cpu_name) in NO_BITBAND_CPUS:
+        return f"the SVD <cpu> {cpu_key(cpu_name)} (Cortex-M7) has no bit-band regions"
+    return f"{profile.name} has no bit-band regions"
 
 
 def sanitize_name(text: object, limit: int = MAX_NAME) -> str:

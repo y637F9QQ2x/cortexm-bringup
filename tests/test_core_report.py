@@ -290,3 +290,19 @@ def test_a_candidate_applied_by_vtor_is_listed_and_counted_once():
     assert [(t["address"], t["status"]) for t in tables] == [(FLASH, APPLY), (other.address, APPLY)]
     rows = markdown(plan, decoded, "T").split("## Vector tables\n", 1)[1].split("\n## ", 1)[0]
     assert rows.count(f"| {other.address:#x} |") == 1
+
+
+def test_bitband_report_names_the_cortex_m7():
+    fw, _table = basic_image(irqs=2)
+    image = fw.image()
+    refs = [(1, 2, 0x22000004)]
+    cm7 = analyze(image, parse_svd(svd_xml("CM7")))
+    decoded = finish(cm7, image, (), refs)
+    text = plaintext(cm7, decoded, "T")
+    assert ("Bit-band: 1 accesses to the alias windows were not decoded (the SVD <cpu> CM7 (Cortex-M7) has no "
+            "bit-band regions).") in text
+    assert "1 accesses were not decoded: the SVD <cpu> CM7 (Cortex-M7) has no bit-band regions." in text
+    assert "1 accesses were not decoded: the SVD \\<cpu\\> CM7 (Cortex-M7)" in markdown(cm7, decoded, "T")
+    v8 = dataclasses.replace(analyze(image), setting="armv8-m.main")
+    text = plaintext(v8, finish(v8, image, (), refs), "T")
+    assert "(armv8-m.main has no bit-band regions)" in text and "1 accesses were not decoded on armv8-m.main." in text

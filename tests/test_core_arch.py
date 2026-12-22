@@ -82,3 +82,20 @@ def test_mpu_model_and_bitband():
 ])
 def test_sanitize_name(text, expected):
     assert arch.sanitize_name(text) == expected
+
+
+def test_cortex_m7_has_no_bitband_regions():
+    assert arch.cpu_key(" cm 7 ") == "CM7" and arch.cpu_key(None) == "" and arch.cpu_key("") == ""
+    assert arch.bitband_applies(V7, "CM4") and arch.bitband_applies(V7, None)
+    assert not arch.bitband_applies(V7, "CM7") and not arch.bitband_applies(V7, "cm7")
+    assert not arch.bitband_applies(V8M, "CM4")
+    assert arch.bitband_absent_reason(V7, "cm7") == "the SVD <cpu> CM7 (Cortex-M7) has no bit-band regions"
+    assert arch.bitband_absent_reason(V8M, "CM7") == "armv8-m.main has no bit-band regions"
+    assert arch.bitband_absent_reason(V6) == "armv6-m has no bit-band regions"
+
+
+def test_newer_cmsis_cpu_profiles():
+    assert arch.cpu_profile("CM52") == arch.cpu_profile("SMC1") == "armv8-m.main"
+    assert arch.cpu_profile("CM42") is None
+    assert arch.resolve_profile("auto", "SMC1", Evidence()) == Profile(8, True, "SVD")
+    assert arch.profile_notes(Profile(8, True, "SVD"), Evidence(), "CM52") == ()

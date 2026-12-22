@@ -251,9 +251,9 @@ def _vtor(plan: Plan, image: Image, profile: Profile, writes: Sequence[VtorWrite
     return tuple(out), tuple(found), tuple(notes)
 
 
-def _bitband(refs: Sequence[Tuple[int, int, int]], profile: Profile, warnings: List[str]
-             ) -> Tuple[Tuple[BitbandAccess, ...], int, Tuple[SiteNote, ...]]:
-    if not bitband_applies(profile):
+def _bitband(refs: Sequence[Tuple[int, int, int]], profile: Profile, warnings: List[str],
+             svd_cpu: Optional[str] = None) -> Tuple[Tuple[BitbandAccess, ...], int, Tuple[SiteNote, ...]]:
+    if not bitband_applies(profile, svd_cpu):
         return (), len(refs), ()
     if len(refs) > MAX_BITBAND_REFS:
         warnings.append(f"more than {MAX_BITBAND_REFS} bit-band accesses were found; only the first "
@@ -316,7 +316,7 @@ def finish(plan: Plan, image: Image, events: Sequence[StoreEvent] = (),
     taken = [label.address for label in plan.functions]
     used = [label.name for label in plan.functions]
     named = plan_names(tables, _svd_names(plan.svd), profile, image, taken, used, tick=tick, others=plan.tables)
-    accesses, skipped, bitband_notes = _bitband(tuple(bitband_refs), profile, warnings)
+    accesses, skipped, bitband_notes = _bitband(tuple(bitband_refs), profile, warnings, svd_cpu)
     blocks, pages = _upgrade(plan, image, profile)
     return Decoded(profile, notes_profile, decoded.events, vtor, tables, named.names, named.layouts,
                    named.functions, decoded.mpu, decoded.mpu_ctrl, decoded.mair, decoded.sau, decoded.sau_ctrl,
