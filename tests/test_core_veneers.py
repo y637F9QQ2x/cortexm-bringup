@@ -72,3 +72,13 @@ def test_nsc_estimate_and_cross_check():
     regions = (SauRegion(0, 0x10007E00, 0x10007E3F, True, True, 0, 0), SauRegion(1, 0, 0xFFFFFFFF, True, False, 0, 0),
                SauRegion(2, None, None, True, True, 0, 0), SauRegion(3, 0x20000000, 0x2000001F, False, True, 0, 0))
     assert cross_check(items, regions) == ((0x10007E08, True), (0x10007E40, False))
+
+
+def test_the_hit_cap_is_flagged(monkeypatch):
+    image = Image([Region(0, (SG + bytes(4)) * 3)])  # three SG instructions that do not overlap
+    assert not find_sg(image).truncated
+    monkeypatch.setattr(veneers, "MAX_HITS", 3)
+    assert not find_sg(image).truncated
+    monkeypatch.setattr(veneers, "MAX_HITS", 2)
+    capped = find_sg(image)
+    assert capped.truncated and len(capped.veneers) == 2

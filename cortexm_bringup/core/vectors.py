@@ -93,6 +93,8 @@ class TableSearch:
     tables: Tuple[VectorTable, ...]
     rejected: int
     warnings: Tuple[str, ...]
+    #: True when a scan or judging cap left positions unscanned or unjudged: the counts are then lower bounds.
+    truncated: bool = False
 
     @property
     def primary(self) -> Optional[VectorTable]:
@@ -603,6 +605,7 @@ def find_tables(image: Image, irq_hint: Optional[int] = None, profile: Optional[
     one (which only raises the warning), so at most that many tables are built.
     """
     candidates, warnings = _candidates(image, profile, tick)
+    truncated = bool(warnings)  # every warning of the scan says that part of the image was not scanned
     spans = _spans(candidates, profile)
     limit, hinted, cap = _limits(irq_hint, profile)
     reset = next((c for c in candidates if c.at_reset), None)
@@ -637,6 +640,7 @@ def find_tables(image: Image, irq_hint: Optional[int] = None, profile: Optional[
             continue
         if len(kept) >= MAX_TABLES:
             warnings.append(f"more than {MAX_TABLES} vector tables were found; only the first {MAX_TABLES} are used.")
+            truncated = True
             break
         start, _end = _region_bounds(image, candidate.address)
         inside, total, ratio = _current_counts(image, fit)
@@ -654,7 +658,7 @@ def find_tables(image: Image, irq_hint: Optional[int] = None, profile: Optional[
         kept = [dataclasses.replace(t, primary=True) if t is primary else t for t in kept]
     if reset_table is not None and reset_table.status == REJECT:
         kept.insert(0, reset_table)  # reported (why the start of the image is not a table), never applied
-    return TableSearch(tuple(kept), rejected, tuple(warnings))
+    return TableSearch(tuple(kept), rejected, tuple(warnings), truncated)
 
 
 def table_at(image: Image, address: int, irq_hint: Optional[int] = None, profile: Optional[Profile] = None,

@@ -555,3 +555,23 @@ def test_base_checks_of_other_tables_count_at_the_current_load_address():
     far.table(0, [0x20001000] + [0x00000101] * 15)
     shifted, _reason = table_at(far.image(), FLASH, delta=-FLASH)
     assert shifted.base_check.in_image == 0 and shifted.base_check.total == 11
+
+
+def test_scan_and_judging_caps_are_flagged(monkeypatch):
+    image, addresses = table_regions()
+    assert len(addresses) > vectors.MAX_TABLES and find_tables(image).truncated  # the judging cap
+    monkeypatch.setattr(vectors, "MAX_CANDIDATES", 50)
+    assert find_tables(image).truncated
+    monkeypatch.setattr(vectors, "MAX_CANDIDATES", 4096)
+    fw = Firmware(FLASH, 0x10000)
+    standard_table(fw, 0, irqs=2)
+    standard_table(fw, 0x8000, irqs=2)
+    assert not find_tables(fw.image()).truncated
+    monkeypatch.setattr(vectors, "MAX_TABLES", 1)
+    assert find_tables(fw.image()).truncated
+    monkeypatch.setattr(vectors, "MAX_TABLES", 64)
+    survivors = Firmware(FLASH, 0x2000)
+    for offset in range(0, 0x2000, 0x80):
+        survivors.put(offset, words(0x20001000, 0x08000001))
+    monkeypatch.setattr(vectors, "MAX_SURVIVORS", 3)
+    assert find_tables(survivors.image()).truncated

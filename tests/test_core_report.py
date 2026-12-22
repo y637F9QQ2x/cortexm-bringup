@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 
-from cortexm_bringup.core import report
+from cortexm_bringup.core import programming, report, vectors, veneers
 from cortexm_bringup.core.arch import MAX_IRQS
 from cortexm_bringup.core.bringup import BringupOptions, analyze, finish, not_decoded
 from cortexm_bringup.core.model import APPLY, CANDIDATE, Image, Region, Unresolved
@@ -215,3 +215,78 @@ def test_metadata_holds_no_negative_integers():
         return not (isinstance(value, int) and not isinstance(value, bool) and value < 0)
 
     assert walk(metadata_summary(plan, decoded))
+
+
+def test_uncapped_counts_are_exact_and_flagged_as_complete():
+    plan, decoded, _entry = full_run()
+    summary_lines = plaintext(plan, decoded, "T").split("Summary:", 1)[1].split("\n\n", 1)[0]
+    assert "at least" not in summary_lines and "SG veneers: 1; other SG instructions: 1." in summary_lines
+    summary = metadata_summary(plan, decoded)
+    assert not (summary["tables_truncated"] or summary["veneers_truncated"] or summary["mpu_regions_truncated"]
+                or summary["sau_regions_truncated"])
+    assert (summary["table_count"], summary["veneer_count"], summary["vtor_count"]) == (1, 1, 1)
+
+
+def test_counts_after_a_region_or_sg_cap_print_at_least(monkeypatch):
+    monkeypatch.setattr(programming, "MAX_REGIONS", 0)
+    monkeypatch.setattr(veneers, "MAX_HITS", 1)
+    plan, decoded, _entry = full_run()
+    assert plan.veneers_truncated and decoded.mpu_truncated and decoded.sau_truncated
+    text = plaintext(plan, decoded, "T")
+    assert "SG veneers: at least 1; other SG instructions: at least 0." in text
+    assert "at least 0 MPU and at least 0 SAU region records" in text
+    summary = metadata_summary(plan, decoded)
+    assert summary["veneers_truncated"] and summary["mpu_regions_truncated"] and summary["sau_regions_truncated"]
+    assert summary["mpu_regions"] == 0 and summary["sau_regions"] == 0
+    assert "at least 0 MPU" in markdown(plan, decoded, "T")
+
+
+def test_counts_after_the_table_cap_print_at_least(monkeypatch):
+    monkeypatch.setattr(vectors, "MAX_TABLES", 1)
+    plan = analyze(back_to_back_tables(3, 16).image(), options=BringupOptions(map_core_peripherals=False))
+    assert plan.tables_truncated and len(plan.tables) == 1
+    text = plaintext(plan, not_decoded(plan), "T")
+    assert "Vector tables: at least 1 applied, at least 0 for another load address" in text
+    assert "; at least 0 other candidates rejected." in text
+    assert metadata_summary(plan, not_decoded(plan))["tables_truncated"]
+    monkeypatch.setattr(vectors, "MAX_CANDIDATES", 0)
+    scanned = analyze(back_to_back_tables(3, 16).image(), options=BringupOptions(map_core_peripherals=False))
+    assert scanned.tables_truncated and scanned.tables == ()
+    assert "No vector table was found (part of the image was not scanned)." in \
+        plaintext(scanned, not_decoded(scanned), "T")
+
+
+def test_metadata_lists_cut_at_max_rows_keep_their_full_counts(monkeypatch):
+    monkeypatch.setattr(report, "MAX_ROWS", 1)
+    fw = Firmware(FLASH, 0x10000)
+    standard_table(fw, 0, irqs=2, code=0x100)
+    standard_table(fw, 0xA000, irqs=2, sp=0x10008000)  # a candidate: two tables in all
+    stubs = [fw.base + 0x8000 + 0x10 * n for n in range(3)]
+    for n, target in enumerate(stubs):
+        fw.stub(target - fw.base)
+        fw.veneer(0x9000 + 0x20 * n, target)
+    image = fw.image()
+    plan = analyze(image)
+    writes = [event(SCS + 0xD08, None, site=FLASH + 0x10 + 2 * n) for n in range(4)]
+    summary = metadata_summary(plan, finish(plan, image, writes))
+    assert len(summary["tables"]) == 1 and summary["table_count"] == 2
+    assert len(summary["veneers"]) == 1 and summary["veneer_count"] == 3
+    assert len(summary["vtor"]) == 1 and summary["vtor_count"] == 4
+    assert not summary["tables_truncated"] and not summary["veneers_truncated"]
+
+
+def test_a_candidate_applied_by_vtor_is_listed_and_counted_once():
+    fw = Firmware(FLASH, 0x10000)
+    standard_table(fw, 0, irqs=2, code=0x100)
+    other = standard_table(fw, 0xA000, irqs=2, sp=0x10008000)
+    image = fw.image()
+    plan = analyze(image)
+    assert [t.status for t in plan.tables] == [APPLY, CANDIDATE]
+    decoded = finish(plan, image, [event(SCS + 0xD08, other.address)])
+    text = plaintext(plan, decoded, "T")
+    assert "Vector tables: 2 applied, 0 for another load address; primary table at" in text
+    assert "candidates not applied" not in text.split("Vector tables:", 1)[1].split("\n", 1)[0]
+    tables = metadata_summary(plan, decoded)["tables"]
+    assert [(t["address"], t["status"]) for t in tables] == [(FLASH, APPLY), (other.address, APPLY)]
+    rows = markdown(plan, decoded, "T").split("## Vector tables\n", 1)[1].split("\n## ", 1)[0]
+    assert rows.count(f"| {other.address:#x} |") == 1

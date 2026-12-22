@@ -28,6 +28,8 @@ Tick = Optional[Callable[[], None]]
 class VeneerSearch:
     veneers: Tuple[Veneer, ...]
     warnings: Tuple[str, ...]
+    #: True when :data:`MAX_HITS` stopped the search: the counts are then lower bounds.
+    truncated: bool = False
 
 
 def decode_bw(hw1: int, hw2: int) -> Optional[int]:
@@ -55,7 +57,7 @@ def find_sg(image: Image, tick: Tick = None) -> VeneerSearch:
             if len(found) >= MAX_HITS:
                 warnings.append(f"more than {MAX_HITS} SG instructions were found; the search stopped at "
                                 f"{address:#x}.")
-                return VeneerSearch(tuple(found), tuple(warnings))
+                return VeneerSearch(tuple(found), tuple(warnings), True)
             hw1 = image.read_u16(address + 4)
             hw2 = image.read_u16(address + 6)
             offset = decode_bw(hw1, hw2) if hw1 is not None and hw2 is not None else None

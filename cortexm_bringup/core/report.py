@@ -104,7 +104,10 @@ def _cap_lines(lines: Sequence[str]) -> Tuple[str, ...]:
 
 
 def _all_tables(plan: Plan, decoded: Decoded) -> Tuple[VectorTable, ...]:
-    return tuple(plan.tables) + tuple(decoded.tables)
+    """Pass-1 and pass-2 tables; a pass-1 candidate that a VTOR write applied in pass 2 is listed once (as applied)."""
+    promoted = {t.address for t in decoded.tables}
+    return tuple(t for t in plan.tables if not (t.status == CANDIDATE and t.address in promoted)) + \
+        tuple(decoded.tables)
 
 
 def _summary(plan: Plan, decoded: Decoded, notes: Sequence[str]) -> Tuple[str, ...]:
@@ -116,15 +119,16 @@ def _summary(plan: Plan, decoded: Decoded, notes: Sequence[str]) -> Tuple[str, .
     mismatched = [t for t in tables if t.status == BASE_MISMATCH]
     candidates = [t for t in tables if t.status == CANDIDATE]
     primary = plan.primary
+    least = "at least " if plan.tables_truncated else ""
     if not tables:
-        lines.append("No vector table was found.")
+        lines.append("No vector table was found" + (" (part of the image was not scanned)." if least else "."))
     else:
-        text = f"Vector tables: {len(applied)} applied, {len(mismatched)} for another load address"
+        text = f"Vector tables: {least}{len(applied)} applied, {least}{len(mismatched)} for another load address"
         if candidates:
-            text += f", {len(candidates)} candidates not applied"
+            text += f", {least}{len(candidates)} candidates not applied"
         if primary is not None:
             text += f"; primary table at {primary.address:#x}"
-        lines.append(text + f"; {plan.rejected} other candidates rejected.")
+        lines.append(text + f"; {least}{plan.rejected} other candidates rejected.")
     if primary is not None and primary.status == BASE_MISMATCH:
         lines.append(f"The load address does not fit the vector table: reopen the file with the load address "
                      f"{_hex(primary.base_check.suggested_base)}. Nothing was applied.")
@@ -138,10 +142,13 @@ def _summary(plan: Plan, decoded: Decoded, notes: Sequence[str]) -> Tuple[str, .
     lines.append(f"Core register blocks: {len(plan.blocks) + len(decoded.blocks)} typed, "
                  f"{len(plan.skipped_blocks)} skipped.")
     real = [v for v in plan.veneers if v.kind == "veneer"]
-    lines.append(f"SG veneers: {len(real)}; other SG instructions: {len(plan.veneers) - len(real)}.")
+    least = "at least " if plan.veneers_truncated else ""
+    lines.append(f"SG veneers: {least}{len(real)}; other SG instructions: {least}{len(plan.veneers) - len(real)}.")
     if decoded.ran:
+        mpu = ("at least " if decoded.mpu_truncated else "") + str(len(decoded.mpu))
+        sau = ("at least " if decoded.sau_truncated else "") + str(len(decoded.sau))
         lines.append(f"Register writes decoded: {decoded.events} stores; {len(decoded.vtor)} VTOR writes, "
-                     f"{len(decoded.mpu)} MPU and {len(decoded.sau)} SAU region records, "
+                     f"{mpu} MPU and {sau} SAU region records, "
                      f"{len(decoded.unresolved)} unresolved.")
         if decoded.bitband_skipped:
             lines.append(f"Bit-band: {decoded.bitband_skipped} accesses to the alias windows were not decoded "
@@ -364,7 +371,9 @@ def plaintext(plan: Plan, decoded: Decoded, title: str, name: str = "",
 def metadata_summary(plan: Plan, decoded: Decoded) -> Dict[str, Any]:
     """A versioned summary for ``bv.store_metadata`` (strings, integers, booleans, lists and dicts only)."""
     tables = []
-    for table in _all_tables(plan, decoded)[:MAX_ROWS]:
+    every = _all_tables(plan, decoded)
+    real = [[v.address, v.target] for v in plan.veneers if v.kind == "veneer"]
+    for table in every[:MAX_ROWS]:
         entry: Dict[str, Any] = {"address": table.address, "status": table.status, "primary": table.primary,
                                  "interrupts": table.irq_count, "score": table.score}
         if table.base_check.suggested_base is not None:
@@ -380,10 +389,19 @@ def metadata_summary(plan: Plan, decoded: Decoded) -> Dict[str, Any]:
         "handlers": [{"address": n.target, "name": plain(n.name, MAX_SHOWN)}
                      for n in (tuple(plan.names) + tuple(decoded.names))[:MAX_HANDLERS]],
         "blocks": [b.symbol for b in tuple(plan.blocks) + tuple(decoded.blocks)],
-        "veneers": [[v.address, v.target] for v in plan.veneers if v.kind == "veneer"][:MAX_ROWS],
-        "vtor": [{"site": w.site, "outcome": plain(w.outcome, MAX_SHOWN)} for w in decoded.vtor][:MAX_ROWS],
+        "veneers": real[:MAX_ROWS],
+        "vtor": [{"site": w.site, "outcome": plain(w.outcome, MAX_SHOWN)} for w in decoded.vtor[:MAX_ROWS]],
+        # The lists above keep at most MAX_ROWS entries; these are the full counts (a list shorter than its
+        # count was cut).  A ``*_truncated`` flag marks a count that a search cap made a lower bound.
+        "table_count": len(every),
+        "veneer_count": len(real),
+        "vtor_count": len(decoded.vtor),
+        "tables_truncated": plan.tables_truncated,
+        "veneers_truncated": plan.veneers_truncated,
         "mpu_regions": len(decoded.mpu),
         "sau_regions": len(decoded.sau),
+        "mpu_regions_truncated": decoded.mpu_truncated,
+        "sau_regions_truncated": decoded.sau_truncated,
         "unresolved": len(decoded.unresolved),
         "decoded": decoded.ran,
     }

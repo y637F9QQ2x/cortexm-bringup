@@ -505,6 +505,9 @@ class Plan:
     existing: Existing = Existing()
     image_base: Optional[int] = None
     map_core: bool = True
+    #: True when a cap of the table search (or of the SG search) dropped positions: those counts are lower bounds.
+    tables_truncated: bool = False
+    veneers_truncated: bool = False
 
     @property
     def primary(self) -> Optional[VectorTable]:
@@ -539,3 +542,6 @@ class Decoded:
     data_notes: Tuple[DataNote, ...] = ()
     warnings: Tuple[str, ...] = ()
     ran: bool = True
+    #: True when the region cap dropped MPU (or SAU) region records: those counts are lower bounds.
+    mpu_truncated: bool = False
+    sau_truncated: bool = False

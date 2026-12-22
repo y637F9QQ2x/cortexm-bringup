@@ -265,3 +265,47 @@ def test_assumed_profiles_mark_pmsav7_records():
     assert all("decoded with the PMSAv7 layout of the assumed ARMv7-M profile; set the profile for an ARMv8-M image"
                in region.issues for region in decoded.mpu)
     assert all(not region.issues for region in decode(sequence(PMSAV7_PROBE), V7).mpu)
+
+
+@pytest.mark.parametrize("profile", [V6, V7])
+def test_mair_writes_under_pmsav7_are_writes_to_absent_registers(profile):
+    decoded = decode(sequence([(MAIR0, 0x44), (MAIR1, 0xFF), (SCS + 0xDBC, 1)]), profile)
+    reasons = [u.reason for u in decoded.unresolved]
+    assert reasons[:2] == [f"no {profile.name} MPU register is at this address (MPU_MAIR0/1 exist on ARMv8-M only); "
+                           "the write is not decoded"] * 2
+    assert reasons[2] == f"no {profile.name} MPU register is at this address (a reserved address); the write is not decoded"
+    assert not any("middle of a register" in r for r in reasons) and decoded.mair == () and decoded.mpu == ()
+    assert decode(sequence([(SCS + 0xDC1, 1)]), profile).unresolved[0].reason == \
+        "a 4-byte store into the middle of a register is not decoded"
+
+
+@pytest.mark.parametrize("profile", [V6, V8B])
+def test_alias_registers_are_absent_without_the_main_extension(profile):
+    writes = [(RNR, 4), (RBAR, 0x08000000), (RASR, 0x0300001F if profile.version == 7 else 0x0803FFE1),
+              (SCS + 0xDA4, 0x20000000), (SCS + 0xDA8, 0x2001FFE1), (SCS + 0xDB4, 0x60000000)]
+    decoded = decode(sequence(writes), profile)
+    assert [r.number for r in decoded.mpu] == [4]
+    reasons = [u.reason for u in decoded.unresolved]
+    assert reasons == [f"no {profile.name} MPU register is at this address (the MPU region alias registers need the "
+                       "Main Extension); the write is not decoded"] * 3
+    assert decode(sequence([(RNR, 4), (SCS + 0xDA8, 1)], width=1), profile).unresolved[0].reason == reasons[0]
+
+
+def test_alias_registers_are_still_decoded_on_mainline_profiles():
+    v7 = decode(sequence([(RNR, 5), (SCS + 0xDA4, 0x20000000), (SCS + 0xDA8, 0x13000011)]), V7)
+    assert [(r.number, r.base) for r in v7.mpu] == [(5, 0x20000000)] and v7.unresolved == ()
+    v8 = decode(sequence([(MAIR0, 0x44), (RNR, 4), (SCS + 0xDA4, 0x20000000), (SCS + 0xDA8, 0x2001FFE1)]), V8M)
+    assert [(r.number, r.base) for r in v8.mpu] == [(5, 0x20000000)] and v8.unresolved == () and len(v8.mair) == 1
+
+
+def test_region_caps_are_flagged(monkeypatch):
+    assert not decode(sequence(PMSAV7_PROBE), V7).mpu_truncated
+    monkeypatch.setattr(programming, "MAX_REGIONS", 1)
+    capped = decode(sequence(PMSAV7_PROBE), V7)
+    assert capped.mpu_truncated and not capped.sau_truncated and len(capped.mpu) == 1
+    exact = decode(sequence([(SAU_RNR, 0), (SAU_RBAR, 0)]), V8M)
+    assert not exact.sau_truncated and len(exact.sau) == 1
+    monkeypatch.setattr(programming, "MAX_REGIONS", 0)
+    assert decode(sequence([(SAU_RNR, 0), (SAU_RBAR, 0)]), V8M).sau_truncated
+    ns = decode(sequence([(SCS_NS + 0xD98, 0), (SCS_NS + 0xD9C, 0)]), V8M)
+    assert ns.mpu_truncated and ns.mpu == ()

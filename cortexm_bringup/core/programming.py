@@ -82,6 +82,9 @@ class Programming:
     notes: Tuple[SiteNote, ...] = ()
     warnings: Tuple[str, ...] = ()
     events: int = 0
+    #: True when :data:`MAX_REGIONS` dropped MPU (or SAU) region records: the counts are then lower bounds.
+    mpu_truncated: bool = False
+    sau_truncated: bool = False
 
 
 def bank_of(address: int) -> Optional[Tuple[str, int]]:
@@ -177,6 +180,7 @@ class _Unit:
 class _Decoder:
     def __init__(self, profile: Profile, global_mair: Dict[Tuple[str, int], int], assumed: bool = False) -> None:
         self.layout = pmsa(profile)
+        self.profile = profile
         self.assumed = assumed
         self.names = RegisterMap(profile)
         self.global_mair = global_mair
@@ -264,6 +268,11 @@ class _Decoder:
                   mair: Dict[Tuple[str, int], Optional[int]]) -> None:
         rbar = next((n for n, at in _RBAR_OFFSETS if at == offset), None)
         rattr = next((n for n, at in _RATTR_OFFSETS if at == offset), None)
+        if not self.profile.mainline:  # the MPU_RBAR/MPU_RASR (MPU_RLAR) aliases need the Main Extension
+            if rbar:
+                rbar = None
+            if rattr:
+                rattr = None
         v8 = self.layout == "v8"
         if offset in (MPU_CTRL, MPU_RNR) or rbar is not None or rattr is not None or (v8 and offset in MAIR_OFFSETS):
             if event.width != 4 and not (offset == MPU_RNR and event.width in (1, 2)):
@@ -289,6 +298,15 @@ class _Decoder:
         elif offset == MPU_TYPE:
             self.other += 1
             self.note(event, f"{self.register(event)} is read-only; the write has no effect")
+        elif offset % 4 == 0:
+            if offset in MAIR_OFFSETS:
+                why = "MPU_MAIR0/1 exist on ARMv8-M only"
+            elif any(offset in (rbar_at, attr_at) for _n, rbar_at, attr_at in MPU_ALIASES):
+                why = "the MPU region alias registers need the Main Extension"
+            else:
+                why = "a reserved address"
+            self.unresolved_write(event, f"no {self.profile.name} MPU register is at this address ({why}); "
+                                         "the write is not decoded")
         else:
             self.unresolved_write(event, f"a {event.width}-byte store into the middle of a register is not decoded")
 
@@ -540,4 +558,6 @@ def decode(events: Sequence[StoreEvent], profile: Profile, tick: Tick = None, as
         decoder.function(function_events)
     return Programming(tuple(decoder.vtor), tuple(decoder.mpu), tuple(decoder.mpu_ctrl), tuple(decoder.mair),
                        tuple(decoder.sau), tuple(decoder.sau_ctrl), tuple(decoder.unresolved), decoder.other,
-                       tuple(decoder.notes), tuple(warnings + decoder.warnings), len(events))
+                       tuple(decoder.notes), tuple(warnings + decoder.warnings), len(events),
+                       decoder.counts.get("MPU S", 0) > MAX_REGIONS or decoder.counts.get("MPU NS", 0) > MAX_REGIONS,
+                       decoder.counts.get("SAU S", 0) > MAX_REGIONS)

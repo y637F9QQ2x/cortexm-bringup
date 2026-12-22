@@ -143,7 +143,8 @@ def analyze(image: Image, svd: Optional[SvdInfo] = None, options: BringupOptions
     warnings += _table_warnings(tables)
     common = dict(profile=profile, profile_notes=notes_profile, tables=tables, rejected=search.rejected, svd=svd,
                   evidence=evidence, setting=options.profile, existing=existing, image_base=image.first_start,
-                  map_core=options.map_core_peripherals)
+                  map_core=options.map_core_peripherals, tables_truncated=search.truncated,
+                  veneers_truncated=sg.truncated)
     if primary is not None and primary.status == BASE_MISMATCH:
         also = primary.base_check.also
         alternatives = f" ({', '.join(f'{b:#x}' for b in also)} fit equally well)" if also else ""
@@ -322,4 +323,5 @@ def finish(plan: Plan, image: Image, events: Sequence[StoreEvent] = (),
                    decoded.unresolved, decoded.other_writes, accesses, skipped,
                    veneers.cross_check(plan.veneers, decoded.sau), blocks, pages,
                    decoded.notes + vtor_notes + bitband_notes, named.notes + _block_notes(blocks, profile),
-                   cap_lines(warnings, MAX_WARNINGS))
+                   cap_lines(warnings, MAX_WARNINGS), mpu_truncated=decoded.mpu_truncated,
+                   sau_truncated=decoded.sau_truncated)
