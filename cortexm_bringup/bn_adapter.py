@@ -13,7 +13,7 @@ import binaryninja as bn
 
 from .core import scs
 from .core.errors import POLL_INTERVAL, AnalysisCancelled
-from .core.bringup import MAX_BITBAND_REFS
+from .core.bringup import BITBAND_PREFIX, MAX_BITBAND_REFS
 from .core.memmap import ALIAS_WINDOWS
 from .core.naming import generated_name
 from .core.model import (DataNote, Decoded, Existing, Field, FunctionLabel, Image, MemoryPage, Plan, Region,
@@ -532,6 +532,7 @@ class _Writer:
         self._due = time.monotonic() + POLL_INTERVAL
         self._comments: Dict[int, List[str]] = {}
         self._site_comments: Dict[Tuple[int, int], List[str]] = {}
+        self._stale: Dict[Tuple[int, int], None] = {}
 
     def check(self) -> None:
         """Count one edit and ask ``cancelled`` every :data:`EDIT_POLL` edits or :data:`POLL_INTERVAL` seconds."""
@@ -573,21 +574,37 @@ class _Writer:
 
         It may rename a name it gave itself and an analysis placeholder
         (``sub_<hex>``, see :func:`~.core.naming.generated_name`); a user's name
-        and a loader's auto name (an ELF's ``Reset_Handler``) are kept.
+        and a loader's auto name (an ELF's ``Reset_Handler``) are kept.  The
+        plugin only defines user symbols, so an auto symbol is never its own,
+        even when an earlier run planned (and stored) the same name for it.
+        ``_start`` is a placeholder only where Binary Ninja synthesizes it: at
+        the entry point of a Mapped or Raw view; an ELF's ``_start`` is kept.
         """
-        if self.ours.get(address) == existing.name:
-            return True
-        return bool(getattr(existing, "auto", False)) and generated_name(existing.name)
+        if not getattr(existing, "auto", False):
+            return self.ours.get(address) == existing.name
+        if existing.name == "_start":
+            return self.synthesized_start(address)
+        return generated_name(existing.name)
+
+    def synthesized_start(self, address: int) -> bool:
+        """Whether a ``_start`` symbol at ``address`` is the one Binary Ninja gives a Mapped or Raw view's entry."""
+        if str(getattr(self.bv, "view_type", "") or "") not in ("Mapped", "Raw"):
+            return False
+        try:
+            if int(getattr(self.bv, "entry_point")) == address:
+                return True
+        except Exception as exc:  # no entry point API: the entry functions decide
+            log("debug", f"no entry point: {exc}")
+        return any(start == address for start, _platform in self.entry_keys())
 
     def symbol(self, address: int, name: str, kind) -> None:
         name = plain(name, 128)
         try:
             existing = self.bv.get_symbol_at(address)
+            if existing is not None and existing.name == name:
+                return  # already shows the name (an auto loader symbol stays the loader's)
             if existing is not None and not self.replaceable(address, existing):
-                if existing.name != name:
-                    self.summary.names_kept += 1
-                return
-            if existing is not None and existing.name == name and not getattr(existing, "auto", False):
+                self.summary.names_kept += 1
                 return
             self.bv.define_user_symbol(bn.Symbol(kind, address, name))
             self.summary.names += 1
@@ -767,6 +784,11 @@ class _Writer:
     def site_comment(self, note: SiteNote) -> None:
         self._site_comments.setdefault((note.function, note.site), []).append(note.line)
 
+    def stale_bitband(self, sites: Sequence[Tuple[int, int]]) -> None:
+        """Bit-band access sites this run gives no note: their ``[cortexm] bit-band alias`` lines are removed."""
+        for key in sites:
+            self._stale.setdefault(key, None)
+
     def flush(self, functions: Dict[int, Any]) -> None:
         for address, lines in self._comments.items():
             self.check()
@@ -794,8 +816,26 @@ class _Writer:
                     self.summary.comments += 1
             except Exception as exc:
                 self.error(f"could not comment {site:#x}: {exc}")
+        for start, site in self._stale:
+            if (start, site) in self._site_comments:
+                continue  # merged above: every earlier [cortexm] line there is already replaced
+            self.check()
+            function = functions.get(start)
+            try:
+                if function is None:
+                    function = self.bv.get_function_at(start)
+                if function is None:
+                    continue  # nothing to clean without the function
+                existing = function.get_comment_at(site) or ""
+                kept = "\n".join(line for line in existing.split("\n") if not line.startswith(BITBAND_PREFIX))
+                if kept != existing:
+                    function.set_comment_at(site, kept)
+                    self.summary.comments += 1
+            except Exception as exc:
+                self.error(f"could not update the comment at {site:#x}: {exc}")
         self._comments = {}
         self._site_comments = {}
+        self._stale = {}
 
     # -- plans
     def blocks(self, blocks: Sequence[ScsBlock]) -> None:
@@ -874,6 +914,7 @@ def apply_pass2(bv, decoded: Decoded, functions: Dict[int, Any], *, cancelled: C
             writer.comment(note)
         for site_note in decoded.site_notes:
             writer.site_comment(site_note)
+        writer.stale_bitband(decoded.bitband_sites)
         writer.flush(functions)
 
     return _run(bv, cancelled, ours or {}, body)

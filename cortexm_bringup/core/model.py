@@ -545,3 +545,6 @@ class Decoded:
     #: True when the region cap dropped MPU (or SAU) region records: those counts are lower bounds.
     mpu_truncated: bool = False
     sau_truncated: bool = False
+    #: ``(function, site)`` of every bit-band access found (annotated or not), so a ``[cortexm] bit-band alias``
+    #: line an earlier run left at a site this run gives no note is removed.
+    bitband_sites: Tuple[Tuple[int, int], ...] = ()

@@ -885,3 +885,110 @@ def test_loader_auto_names_are_kept_and_placeholders_replaced():
     assert view.get_symbol_at(table.targets[3]).name != "sub_8000060"
     assert view.get_symbol_at(FLASH).name == "g_pfnVectors" and view.get_data_var_at(FLASH) is not None
     assert summary.names_kept >= 2
+
+
+def test_a_loader_name_an_earlier_run_planned_too_is_not_taken_for_its_own():
+    fw, table = basic_image(irqs=4, unique_irqs=(0, 1))
+    view = mapped_view(fw)
+    loader = bn.auto_symbol(bn.SymbolType.FunctionSymbol, table.targets[16], "USART1_IRQHandler")
+    view.define_auto_symbol(loader)
+    svd = parse_svd(svd_xml("CM4", (("USART1", 0, "u"),), num_interrupts=4))
+    image, plan = plan_for(view, svd)
+    first = adapter.apply_pass1(view, plan)
+    adapter.store_state(view, metadata_summary(plan, finish(plan, image)))
+    assert first.names_kept == 0 and view.get_symbol_at(table.targets[16]) is loader
+    ours = adapter.previous_names(view)
+    assert ours[table.targets[16]] == "USART1_IRQHandler"  # stored, as a 1.0.2 run stores it too
+    _image, again = plan_for(view)  # without the SVD the plan says IRQ0_Handler
+    assert any(label.name == "IRQ0_Handler" for label in again.functions)
+    summary = adapter.apply_pass1(view, again, ours=ours)
+    assert view.get_symbol_at(table.targets[16]) is loader and loader.auto
+    assert summary.names_kept >= 1
+
+
+def test_a_loader_name_equal_to_the_plan_is_left_as_it_is_on_a_rerun():
+    fw, table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    loader = bn.auto_symbol(bn.SymbolType.FunctionSymbol, table.targets[1], "Reset_Handler")
+    view.define_auto_symbol(loader)
+    image, plan = plan_for(view)
+    adapter.apply_pass1(view, plan)
+    adapter.store_state(view, metadata_summary(plan, finish(plan, image)))
+    view.mutations.clear()
+    _image, again = plan_for(view)
+    summary = adapter.apply_pass1(view, again, ours=adapter.previous_names(view))
+    assert view.get_symbol_at(table.targets[1]) is loader and loader.auto
+    assert ("symbol", table.targets[1]) not in view.mutations
+    assert summary.names == 0 and summary.names_kept == 0
+
+
+def test_start_is_a_placeholder_only_at_the_entry_of_a_mapped_or_raw_view():
+    fw, table = basic_image(irqs=2)
+    elf = mapped_view(fw)
+    elf.view_type = "ELF"
+    elf.define_auto_symbol(bn.auto_symbol(bn.SymbolType.FunctionSymbol, table.targets[1], "_start"))
+    elf.add_fake_function(table.targets[1], entry=True)
+    _image, plan = plan_for(elf)
+    summary = adapter.apply_pass1(elf, plan)
+    assert elf.get_symbol_at(table.targets[1]).name == "_start" and summary.names_kept >= 1
+
+    mapped = mapped_view(fw)  # the entry function is at the load address, on the vector table
+    mapped.define_auto_symbol(bn.auto_symbol(bn.SymbolType.DataSymbol, FLASH, "_start"))
+    mapped.define_auto_symbol(bn.auto_symbol(bn.SymbolType.FunctionSymbol, table.targets[1], "_start"))
+    _image, plan = plan_for(mapped)
+    adapter.apply_pass1(mapped, plan)
+    assert mapped.get_symbol_at(FLASH).name == "__vector_table"
+    assert mapped.get_symbol_at(table.targets[1]).name == "_start"  # not the entry point
+
+    raw = mapped_view(fw, entry=False)
+    raw.view_type = "Raw"
+    raw.entry_point = FLASH
+    raw.define_auto_symbol(bn.auto_symbol(bn.SymbolType.DataSymbol, FLASH, "_start"))
+    _image, plan = plan_for(raw)
+    adapter.apply_pass1(raw, plan)
+    assert raw.get_symbol_at(FLASH).name == "__vector_table"
+
+
+def test_a_rerun_removes_bitband_lines_it_does_not_write_again():
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    image, plan = plan_for(view)
+    adapter.apply_pass1(view, plan)
+    function = thumb_function(view, FLASH + 0x400)
+    refs = ((FLASH + 0x400, FLASH + 0x402, 0x22000084), (FLASH + 0x400, FLASH + 0x404, 0x42000000),
+            (FLASH + 0x700, FLASH + 0x702, 0x22000000))  # no function at 0x8000700: nothing to clean there
+    first = finish(plan, image, (), refs)
+    assert len(first.bitband) == 3 and first.bitband_sites == tuple((f, s) for f, s, _a in refs)
+    adapter.apply_pass2(view, first, {FLASH + 0x400: function})
+    assert function.get_comment_at(FLASH + 0x402).startswith("[cortexm] bit-band alias 0x22000084")
+    function.set_comment_at(FLASH + 0x402, "mine\n" + function.get_comment_at(FLASH + 0x402))
+    _image, cm7 = plan_for(view, parse_svd(svd_xml("CM7")))
+    second = finish(cm7, image, (), refs)
+    assert second.bitband == () and second.bitband_skipped == 3
+    summary = adapter.apply_pass2(view, second, {})
+    assert function.get_comment_at(FLASH + 0x402) == "mine"
+    assert function.get_comment_at(FLASH + 0x404) == ""
+    assert summary.comments == 2 and summary.errors == 0
+    again = adapter.apply_pass2(view, second, {FLASH + 0x400: function})
+    assert again.comments == 0  # nothing left to remove
+
+
+def test_a_bitband_site_annotated_again_is_merged_once_and_failures_are_counted(monkeypatch):
+    fw, _table = basic_image(irqs=2)
+    view = mapped_view(fw)
+    image, plan = plan_for(view)
+    adapter.apply_pass1(view, plan)
+    function = thumb_function(view, FLASH + 0x400)
+    refs = ((FLASH + 0x400, FLASH + 0x402, 0x22000084),)
+    decoded = finish(plan, image, (), refs)
+    adapter.apply_pass2(view, decoded, {FLASH + 0x400: function})
+    assert adapter.apply_pass2(view, decoded, {FLASH + 0x400: function}).comments == 0
+    assert function.get_comment_at(FLASH + 0x402).count("[cortexm]") == 1
+    _image, cm7 = plan_for(view, parse_svd(svd_xml("CM7")))
+
+    def broken(site):
+        raise RuntimeError("no comment API")
+
+    monkeypatch.setattr(function, "get_comment_at", broken)
+    summary = adapter.apply_pass2(view, finish(cm7, image, (), refs), {FLASH + 0x400: function})
+    assert summary.errors == 1 and any("could not update the comment at 0x8000402" in t for _l, t, _g in bn.LOG)

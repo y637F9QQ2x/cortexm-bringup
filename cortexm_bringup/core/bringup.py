@@ -15,9 +15,11 @@ from .model import (APPLY, BASE_MISMATCH, CANDIDATE, REJECT, BitbandAccess, Data
                     VectorTable, VtorWrite, cap_lines)
 from .naming import plan_names
 
-__all__ = ["MAX_BITBAND_REFS", "MAX_WARNINGS", "BringupOptions", "analyze", "finish", "not_decoded"]
+__all__ = ["BITBAND_PREFIX", "MAX_BITBAND_REFS", "MAX_WARNINGS", "BringupOptions", "analyze", "finish", "not_decoded"]
 
 MAX_BITBAND_REFS = 200000
+#: How a bit-band site comment line starts (a rerun removes the ones it does not write again).
+BITBAND_PREFIX = f"{COMMENT_PREFIX} bit-band alias "
 #: Warnings kept in a plan or a pass-2 result; the rest are counted.
 MAX_WARNINGS = 100
 #: VTOR writes handled between two cancellation polls.
@@ -267,7 +269,7 @@ def _bitband(refs: Sequence[Tuple[int, int, int]], profile: Profile, warnings: L
             continue
         note = "" if target.aligned else "unaligned alias address"
         accesses.append(BitbandAccess(site, function, alias, target.word, target.bit, target.window, note))
-        text = (f"{COMMENT_PREFIX} bit-band alias {alias:#x}: bit {target.bit} of the word at {target.word:#x} "
+        text = (f"{BITBAND_PREFIX}{alias:#x}: bit {target.bit} of the word at {target.word:#x} "
                 f"({target.window}; byte {target.byte:#x} bit {target.bit_in_byte})")
         notes.append(SiteNote(function, site, text + (f"; {note}" if note else "")))
     return tuple(accesses), 0, tuple(notes)
@@ -316,7 +318,8 @@ def finish(plan: Plan, image: Image, events: Sequence[StoreEvent] = (),
     taken = [label.address for label in plan.functions]
     used = [label.name for label in plan.functions]
     named = plan_names(tables, _svd_names(plan.svd), profile, image, taken, used, tick=tick, others=plan.tables)
-    accesses, skipped, bitband_notes = _bitband(tuple(bitband_refs), profile, warnings, svd_cpu)
+    bitband_refs = tuple(bitband_refs)
+    accesses, skipped, bitband_notes = _bitband(bitband_refs, profile, warnings, svd_cpu)
     blocks, pages = _upgrade(plan, image, profile)
     return Decoded(profile, notes_profile, decoded.events, vtor, tables, named.names, named.layouts,
                    named.functions, decoded.mpu, decoded.mpu_ctrl, decoded.mair, decoded.sau, decoded.sau_ctrl,
@@ -324,4 +327,5 @@ def finish(plan: Plan, image: Image, events: Sequence[StoreEvent] = (),
                    veneers.cross_check(plan.veneers, decoded.sau), blocks, pages,
                    decoded.notes + vtor_notes + bitband_notes, named.notes + _block_notes(blocks, profile),
                    cap_lines(warnings, MAX_WARNINGS), mpu_truncated=decoded.mpu_truncated,
-                   sau_truncated=decoded.sau_truncated)
+                   sau_truncated=decoded.sau_truncated,
+                   bitband_sites=tuple(dict.fromkeys((function, site) for function, site, _alias in bitband_refs)))
