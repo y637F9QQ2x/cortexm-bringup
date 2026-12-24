@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import gzip
+import hashlib
 import io
 import os
+import re
 import sys
 import tokenize
 import unicodedata
@@ -325,11 +327,26 @@ def test_text_files_are_utf8_lf_without_bom():
 
 
 DATA_DIR = os.path.join(ROOT, "tests", "data")
-#: Signs of a machine's paths (home directories, user profiles, this workspace) that no shipped file may contain;
+#: Signs of a machine's paths (home directories and user profiles) that no shipped file may contain;
 #: spelled in pieces so that this file does not match itself.
 MACHINE_PATHS = tuple(a + b for a, b in ((b"/ho", b"me/"), (b"/Us", b"ers/"), (b"/ro", b"ot/"), (b":\\Us", b"ers"),
-                                         (b":/Us", b"ers"), (b"AppD", b"ata"), (b":/To", b"ols"),
-                                         (b":\\To", b"ols")))
+                                         (b":/Us", b"ers"), (b"AppD", b"ata")))
+#: SHA-256 digests of local top-level folder names that no shipped file may name after a drive root (``X:/``).
+LOCAL_ROOTS = frozenset({"f9d35d43770d39092a663e665e82ae1d84a9e0da3d0d10c407acada6a40cd281"})
+DRIVE_PATH = re.compile(rb":(?:\\\\|\\|/)([A-Za-z0-9_.-]+)")
+
+
+def _digest(word: str) -> str:
+    return hashlib.sha256(word.encode("ascii")).hexdigest()
+
+
+def _names_a_local_root(raw: bytes) -> bool:
+    """True when the first folder name after a colon and a path separator in ``raw`` starts with a listed root."""
+    for match in DRIVE_PATH.finditer(raw):
+        name = match.group(1).decode("ascii").lower()
+        if any(_digest(name[:size]) in LOCAL_ROOTS for size in range(1, len(name) + 1)):
+            return True
+    return False
 
 
 def _data_files() -> list:
@@ -362,6 +379,7 @@ def test_bundled_test_data_is_small_documented_and_free_of_machine_paths():
         raw = _contents(path)
         for needle in MACHINE_PATHS:
             assert needle not in raw, (_rel(path), needle)
+        assert not _names_a_local_root(raw), _rel(path)
     for name in sorted(os.listdir(DATA_DIR)):
         if name != "PROVENANCE.md":
             assert f"`{name}`" in provenance or f"`{name}/`" in provenance, f"PROVENANCE.md does not describe {name}"
@@ -395,10 +413,24 @@ def test_shipped_files_name_no_machine_paths():
             raw = handle.read()
         for needle in MACHINE_PATHS:
             assert needle not in raw, (_rel(path), needle)
+        assert not _names_a_local_root(raw), _rel(path)
 
 
-ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic", "cl" + "aude" + ".ai")
+ATTRIBUTION_PHRASES = ("co-authored" + "-by",)
 """Spelled in pieces so that this file does not match itself."""
+#: ``(length, SHA-256 digest)`` of each vendor or product name that no shipped text may contain, in any word.
+ATTRIBUTION_NAMES = ((6, "c857d09db23e6822e3600bc06ad8d58f92ed62bc8efd81c753f77048662cb97d"),
+                     (9, "c70eca6b0f88f44d81a41311647e50fda1ac454ec04ffd442b0eb4743a993131"))
+
+
+def _attribution_names(lowered: str) -> list:
+    """The listed names found inside the runs of letters of ``lowered`` (a substring search, by digest)."""
+    found = []
+    for run in sorted(set(re.findall(r"[a-z]+", lowered))):
+        for size, digest in ATTRIBUTION_NAMES:
+            if any(_digest(run[start:start + size]) == digest for start in range(len(run) - size + 1)):
+                found.append(run)
+    return found
 
 
 def test_no_ai_attribution_anywhere():
@@ -411,6 +443,7 @@ def test_no_ai_attribution_anywhere():
             lowered = handle.read().lower()
         for phrase in ATTRIBUTION_PHRASES:
             assert phrase not in lowered, f"{_rel(path)} mentions {phrase!r}"
+        assert not _attribution_names(lowered), f"{_rel(path)} mentions {_attribution_names(lowered)!r}"
 
 
 def test_no_author_byline_in_the_readme():
