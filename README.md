@@ -3,11 +3,11 @@
 Turns a raw little-endian ARMv6-M, ARMv7-M or ARMv8-M firmware image into a
 database you can navigate in Binary Ninja, and writes a Markdown report of
 what it found. Open the image as a Mapped view with the platform `thumb2` (or
-`armv7`) and its load address, then run one command: the plugin finds the
+`armv7`) and its load address, then run one command. The plugin finds the
 vector tables, checks the load address against them, creates and names the
 handlers, adds the SRAM below the initial stack pointer, maps and types the
-core registers, labels TrustZone-M secure gateway veneers and, after Binary
-Ninja has analyzed the new functions, decodes how the code programs VTOR,
+core registers and labels TrustZone-M secure gateway veneers. After Binary
+Ninja has analyzed the new functions, it decodes how the code programs VTOR,
 the MPU and the SAU.
 
 All commands are in the `Plugins > Cortex-M Bring-up` menu; the settings are
@@ -16,138 +16,172 @@ come from the `Cortex-M Bring-up` logger.
 
 ## Features
 
-- **Vector tables anywhere.** Every 128-byte aligned address (the alignment
-  VTOR requires) and the start of the image are checked against the
-  architectural rules: a word-aligned initial stack pointer in Code, SRAM or
-  external RAM space, a Reset entry with the Thumb bit set, and NMI,
-  HardFault, SVCall, PendSV and SysTick entries that are 0 or Thumb
-  addresses (never erased flash). Away from the start of the image a table
-  needs all 16 system entries; at the start a short table (stack pointer and
-  Reset, code right after) is accepted. Several tables are kept, so a
-  bootloader and its application are both found, as is a table behind a
-  boot header (for example at 0x100). The external interrupt entries are
-  read up to a word that is neither 0 nor a handler address in the image, up
-  to where the handler code starts, or up to the profile's limit (32, 496 or
-  480); the interrupt count of an SVD caps them and keeps unused (zero)
-  entries.
-- **Vendor words in reserved entries.** The reserved entries (7 to 10 and 13)
-  and, unless the profile is known to have the Main Extension, the
-  MemManage, BusFault, UsageFault and DebugMonitor entries are not checked:
-  vendors keep boot data there. An NXP LPC checksum in entry 7, NXP image
-  length and image type words in entries 8 and 9, and a Silicon Labs
-  application properties pointer in entry 13 keep the table whole; such words
-  lower the table's score and never become handler names or references. A
-  table found only by the scan must have 0 or one of these words (an image
-  length up to the end of the image, an image type below 0x10000, a header
-  offset inside the image, a word-aligned pointer into the image) there.
-- **Load address check by layout.** For the table at the start of the image
-  (else the strongest table elsewhere), at least three quarters of the
-  handler entries, the Reset entry included, must point into the image; a
-  handler target inside the table's own entries rules the load address out;
-  and the load addresses 0x80 apart are compared by how many handler targets
-  land on zero or erased bytes and how many look like function starts (after
-  a return, branch, padding or literal pool word, or at a `PUSH {..., LR}`).
-  When another load address fits better, nothing is changed and the report
-  gives it (the one whose handlers start right after the table, then the
-  most aligned one, wins a tie), with the range of load addresses that keep
-  the handlers in the image. When other load addresses fit exactly as well,
-  the plugin applies the current one and says so in the report. A table is
-  never shortened to fit the current load address. Finding the load address
-  itself is left to Binary Ninja's Base Address Scan Engine; the plugin never
-  rebases.
-- **Candidates.** A table found only by the scan is applied when its own
-  handlers follow it, its stack is in the same memory region as the primary
-  table's and its score is high enough. Otherwise it is listed in the report
-  as a candidate and not applied (for example a stored copy of an
-  application linked elsewhere); a VTOR write that points at a candidate
-  applies it.
-- **Handlers.** A Thumb function is created at each handler target in the
-  image and named after its slot (`Reset_Handler`, `HardFault_Handler`,
-  `SVC_Handler`, ...). The target most slots share is `Default_Handler`; other
-  shared targets take the name of their lowest slot; every slot list is in a
-  comment. External interrupts are `<NAME>_IRQHandler` with the names of the
-  `<interrupt>` elements of an SVD file, else `IRQ<n>_Handler`. Tables other
-  than the primary one add `_<address>` to the names, and a name given twice
-  gets `_2`, `_3`, ... Names stay within 128 characters: a long SVD name is
-  shortened, never the `_IRQHandler`, table or `_<n>` part. Each table gets a
-  structure type (`cortexm_vectors_<address>`), a symbol (`__vector_table`)
-  and data references from its slots to the handlers. Functions on a vector
-  table are removed (Binary Ninja creates one at a Mapped view's entry point,
-  its load address, as a user function) unless the user named them as code
-  or, for functions other than that entry function, changed them; so are
-  functions Binary Ninja's analysis created in the ARM instruction set at a
-  Thumb handler address, while functions the user created there are kept.
-- **SRAM.** An unbacked, writable segment ends at the initial stack pointer
-  (rounded up to 1 KiB) and starts at the start of its region (0x20000000 for
-  SRAM, 0x60000000 or 0x80000000 for external RAM, the 1 MiB block of the
-  stack pointer in the Code region), at most `maxSramSize` bytes below its end
-  and above any segment the view already has.
-- **Core registers without an SVD.** The register blocks of the Private
-  Peripheral Bus are mapped (writable, not executable, read/write data
-  sections, so register reads are never folded into constants) and typed:
-  `NVIC`, `SCB`, `SysTick`, `SCnSCB`, `MPU` (PMSAv7 or PMSAv8 layout), `SAU`,
-  `CoreDebug`, `STIR`, `FPU`, `CacheMaint`, `DWT`, `ITM` and `FPB`, as each
-  profile implements them, plus the `<BLOCK>_NS` non-secure alias at
-  0xE002E000 on ARMv8-M. A block whose addresses already carry another symbol
-  or another user type (for example from the built-in SVD import) is left
-  alone and listed in the report. When an existing segment overlaps a
-  register page, the page is not added: a block no segment touches gets a
-  segment of its own size, and a block an existing segment covers only in
-  part is not typed.
-- **TrustZone-M veneers.** SG instructions are found by their encoding; an SG
-  followed by a B.W to code in the image is a secure gateway veneer. The
-  veneer is labeled `sg_veneer_<entry>` with a reference to its secure entry,
-  the entry becomes a function (`secure_entry_<address>` unless a handler
-  name applies), and the report gives the range the veneers occupy (the
-  Non-secure Callable region covers at least that). An SG without a B.W is
-  listed as an inline secure entry.
-- **Register programming (after analysis).** The MLIL of every function is
-  read (Binary Ninja records no code reference to an address that no segment
-  maps, so references are not relied on), and constant stores into the
-  System Control Space and its non-secure alias are replayed per function in
-  program order and commented where they happen. Register state (the region
-  number, a base address written before) is carried from one store to the
-  next only along a straight path; at a branch target or a join of paths it
-  starts again from unknown.
-  - VTOR and VTOR_NS writes: a table at the written address is checked and
-    applied (handlers, type, names); an address in SRAM is reported as a table
-    built at run time. Tables found through VTOR count toward the same limit
-    of 64 tables as the others.
-  - PMSAv7 MPU: `RNR`, `RBAR` (with the VALID/REGION override), `RASR` and the
-    `A1` to `A3` aliases, decoded to address range, size, access permissions,
-    XN, memory type and subregions; `MPU_CTRL` bits.
-  - PMSAv8 MPU: `RBAR`, `RLAR`, the aliases (region `(RNR & ~3) + n`) and
-    `MAIR0`/`MAIR1` attributes (Device or Normal with cache policies).
-  - SAU: `CTRL`, `RNR`, `RBAR`, `RLAR` with the NSC bit; the veneers are
-    checked against the decoded Non-secure Callable regions.
-  - Other core register writes get their register name and value.
-  - A value or region number the code does not determine is reported as
-    unresolved, never guessed. Base addresses not aligned to the region size,
-    `SIZE` below 4 and limits below the base are listed as issues. When the
-    profile only comes from the default, PMSAv7 region records say that their
-    layout is assumed.
-- **Bit-band accesses (ARMv7-M).** Every constant-address load or store into
-  the two alias windows (0x22000000 and 0x42000000) found in the MLIL, also
-  one nested in a condition or an argument, is commented with the word and
-  bit it selects.
-- **Profile.** The `profile` setting wins; with `auto` the SVD `<cpu>` decides
-  (CM0, CM0PLUS, CM1, SC000: ARMv6-M; CM3, SC300, CM4, CM7: ARMv7-M; CM23:
-  ARMv8-M Baseline; CM33, CM35P, CM52, CM55, CM85, SMC1: ARMv8-M Mainline),
-  else evidence in the image (SG veneers or SAU, MAIR or non-secure alias writes mean
-  ARMv8-M; MemManage, BusFault, UsageFault or DebugMonitor entries mean a
-  Mainline profile), else ARMv7-M. A primary table without those entries and
-  with at most 32 interrupts adds a note that the image may be ARMv6-M or
-  ARMv8-M Baseline. When register writes found after analysis change the
-  profile, the missing blocks are added. Evidence that disagrees with the
-  setting or the SVD is reported.
-- **Safe on any input.** Every read is bounds-checked and every search is
-  capped (scan candidates per region and per image, tables, interrupts, SG
-  instructions, functions read, register writes, bit-band accesses, regions,
-  report rows and lines, warnings, handler names remembered across runs);
-  SVD files are parsed without DTDs, entities or name interning, with size,
-  depth, element, distinct-name and tag-length limits, and repeated problems
-  in them are counted rather than listed. A cap that is reached is a warning
-  in the report, never a crash.
+### Vector tables
+
+Every 128-byte aligned address (the alignment VTOR requires) and the start
+of the image are checked against the architectural rules: a word-aligned
+initial stack pointer in Code, SRAM or external RAM space, a Reset entry
+with the Thumb bit set, and NMI, HardFault, SVCall, PendSV and SysTick
+entries that are 0 or Thumb addresses (never erased flash). Away from the
+start of the image a table needs all 16 system entries; at the start a short
+table (stack pointer and Reset, code right after) is accepted. Several
+tables are kept, so a bootloader and its application are both found, as is
+a table behind a boot header (for example at 0x100). The external interrupt
+entries are read up to a word that is neither 0 nor a handler address in
+the image, up to where the handler code starts, or up to the profile's
+limit (32, 496 or 480); the interrupt count of an SVD caps them and keeps
+unused (zero) entries.
+
+### Reserved entries and vendor words
+
+The reserved entries (7 to 10 and 13) and, unless the profile is known to
+have the Main Extension, the MemManage, BusFault, UsageFault and
+DebugMonitor entries are not checked, because vendors keep boot data there.
+An NXP LPC checksum in entry 7, NXP image length and image type words in
+entries 8 and 9, and a Silicon Labs application properties pointer in entry
+13 keep the table whole; such words lower the table's score and never
+become handler names or references. A table found only by the scan must
+have 0 or one of these words there: an image length up to the end of the
+image, an image type below 0x10000, a header offset inside the image, or a
+word-aligned pointer into the image.
+
+### Load address check
+
+For the table at the start of the image (else the strongest table
+elsewhere), at least three quarters of the handler entries, the Reset entry
+included, must point into the image, and a handler target inside the
+table's own entries rules the load address out. Load addresses 0x80 apart
+are then compared by how many handler targets land on zero or erased bytes
+and how many look like function starts (after a return, branch, padding or
+literal pool word, or at a `PUSH {..., LR}`). When another load address
+fits better, nothing is changed and the report gives it (the one whose
+handlers start right after the table, then the most aligned one, wins a
+tie), with the range of load addresses that keep the handlers in the image.
+When other load addresses fit exactly as well, the plugin applies the
+current one and says so in the report. A table is never shortened to fit
+the current load address.
+
+### Candidate tables
+
+A table found only by the scan is applied when its own handlers follow it,
+its stack is in the same memory region as the primary table's and its score
+is high enough. Otherwise it is listed in the report as a candidate and not
+applied (for example a stored copy of an application linked elsewhere); a
+VTOR write that points at a candidate applies it.
+
+### Handlers
+
+A Thumb function is created at each handler target in the image and named
+after its slot (`Reset_Handler`, `HardFault_Handler`, `SVC_Handler`, ...).
+The target most slots share is `Default_Handler`; other shared targets take
+the name of their lowest slot; every slot list is in a comment. External
+interrupts are `<NAME>_IRQHandler` with the names of the `<interrupt>`
+elements of an SVD file, else `IRQ<n>_Handler`. Tables other than the
+primary one add `_<address>` to the names, and a name given twice gets
+`_2`, `_3`, ... Names stay within 128 characters: a long SVD name is
+shortened, never the `_IRQHandler`, table or `_<n>` part. Each table gets a
+structure type (`cortexm_vectors_<address>`), a symbol (`__vector_table`)
+and data references from its slots to the handlers. Functions on a vector
+table are removed (Binary Ninja creates one at a Mapped view's entry point,
+its load address, as a user function) unless the user named them as code
+or, for functions other than that entry function, changed them; so are
+functions Binary Ninja's analysis created in the ARM instruction set at a
+Thumb handler address, while functions the user created there are kept.
+
+### SRAM
+
+An unbacked, writable segment ends at the initial stack pointer (rounded up
+to 1 KiB) and starts at the start of its region (0x20000000 for SRAM,
+0x60000000 or 0x80000000 for external RAM, the 1 MiB block of the stack
+pointer in the Code region), at most `maxSramSize` bytes below its end and
+above any segment the view already has.
+
+### Core registers
+
+The register blocks of the Private Peripheral Bus are mapped and typed
+without an SVD: `NVIC`, `SCB`, `SysTick`, `SCnSCB`, `MPU` (PMSAv7 or PMSAv8
+layout), `SAU`, `CoreDebug`, `STIR`, `FPU`, `CacheMaint`, `DWT`, `ITM` and
+`FPB`, as each profile implements them, plus the `<BLOCK>_NS` non-secure
+alias at 0xE002E000 on ARMv8-M. The register memory is writable and
+non-executable, with read/write data sections, so Binary Ninja does not fold
+register reads into constants. A register page that an existing segment
+overlaps is skipped. A block that no segment touches gets a segment of its
+own size, and a block that an existing segment covers only in part stays
+untyped. A block whose addresses already carry another symbol or another
+user type (for example from the built-in SVD import) is skipped and listed
+in the report.
+
+### TrustZone-M veneers
+
+SG instructions are found by their encoding; an SG followed by a B.W to code
+in the image is a secure gateway veneer. The veneer is labeled
+`sg_veneer_<entry>` with a reference to its secure entry, the entry becomes
+a function (`secure_entry_<address>` unless a handler name applies), and the
+report gives the range the veneers occupy (the Non-secure Callable region
+covers at least that). An SG without a B.W is listed as an inline secure
+entry.
+
+### Register programming
+
+After analysis, the plugin reads the MLIL of every function instead of
+following code references, because Binary Ninja records code references
+only to addresses that a segment maps. Constant stores into the System
+Control Space and its non-secure alias are replayed per function in program
+order and commented where they happen. Register state (the region number, a
+base address written before) is carried from one store to the next only
+along a straight path; at a branch target or a join of paths it starts
+again from unknown.
+
+- VTOR and VTOR_NS writes: a table at the written address is checked and
+  applied (handlers, type, names); an address in SRAM is reported as a table
+  built at run time. Tables found through VTOR count toward the same limit
+  of 64 tables as the others.
+- PMSAv7 MPU: `RNR`, `RBAR` (with the VALID/REGION override), `RASR` and the
+  `A1` to `A3` aliases, decoded to address range, size, access permissions,
+  XN, memory type and subregions; `MPU_CTRL` bits.
+- PMSAv8 MPU: `RBAR`, `RLAR`, the aliases (region `(RNR & ~3) + n`) and
+  `MAIR0`/`MAIR1` attributes (Device or Normal with cache policies).
+- SAU: `CTRL`, `RNR`, `RBAR`, `RLAR` with the NSC bit; the veneers are
+  checked against the decoded Non-secure Callable regions.
+- Other core register writes get their register name and value.
+
+A value or region number the code does not determine is reported as
+unresolved. Base addresses not aligned to the region size, `SIZE` below 4
+and limits below the base are listed as issues. When the profile only comes
+from the default, PMSAv7 region records say that their layout is assumed.
+
+### Bit-band accesses (ARMv7-M)
+
+Every constant-address load or store into the two alias windows (0x22000000
+and 0x42000000) found in the MLIL, also one nested in a condition or an
+argument, is commented with the word and bit it selects.
+
+### Profile
+
+The `profile` setting wins; with `auto` the SVD `<cpu>` decides (CM0,
+CM0PLUS, CM1, SC000: ARMv6-M; CM3, SC300, CM4, CM7: ARMv7-M; CM23: ARMv8-M
+Baseline; CM33, CM35P, CM52, CM55, CM85, SMC1: ARMv8-M Mainline), else
+evidence in the image (SG veneers or SAU, MAIR or non-secure alias writes
+mean ARMv8-M; MemManage, BusFault, UsageFault or DebugMonitor entries mean a
+Mainline profile), else ARMv7-M. A primary table without those entries and
+with at most 32 interrupts adds a note that the image may be ARMv6-M or
+ARMv8-M Baseline. When register writes found after analysis change the
+profile, the missing blocks are added. Evidence that disagrees with the
+setting or the SVD is reported.
+
+### Input limits
+
+Every read is bounds-checked and every search is capped (scan candidates
+per region and per image, tables, interrupts, SG instructions, functions
+read, register writes, bit-band accesses, regions, report rows and lines,
+warnings, handler names remembered across runs). SVD files are parsed
+without DTDs, entities or name interning, with size, depth, element,
+distinct-name and tag-length limits; a repeated problem in them is shown
+with up to three examples and then only counted. A cap that is reached adds
+a warning to the report. Six tests in `tests/test_core_fuzz.py` each run
+the core on 2,500 mutated images, SVD documents or random register-write
+sequences and check that only `ParseError` (or its subclass `LimitError`)
+is raised and that every output stays within its cap.
 
 ## Installation
 
@@ -189,8 +223,8 @@ Notes:
   lines are replaced.
 - With `Reset_Handler` open,
   `Plugins > Main Finder > Find From Current Function (Report Only)` (or
-  `Find and Annotate From Current Function`) of Main Finder (`entry-finder`),
-  part of the same suite, follows the startup code to `main`.
+  `Find and Annotate From Current Function`) follows the startup code to
+  `main`. Main Finder (`entry-finder`) is part of the same suite.
 
 ## Settings
 
@@ -241,10 +275,10 @@ model = next(m for n, m in sys.modules.items() if n.endswith("cortexm_bringup.co
 
 - Raw little-endian images in a Mapped view only. The plugin checks the load
   address but does not find or change it; reopen the file with the address
-  the report suggests (or the one Binary Ninja's base detection finds). The
-  check compares load addresses 0x80 apart by the code at the handler
-  targets; when several fit exactly as well it says so but cannot tell them
-  apart.
+  the report suggests (or the one Binary Ninja's Base Address Scan Engine
+  finds). The check compares load addresses 0x80 apart by the code at the
+  handler targets; when several fit exactly as well it says so but cannot
+  tell them apart.
 - Vendor peripherals are not mapped: use Binary Ninja's SVD import (or
   Firmware Ninja). Only `<cpu>` and `<interrupt>` are read from an SVD.
 - RAM contents and their initialization (data and bss copy loops), the
@@ -259,10 +293,10 @@ model = next(m for n, m in sys.modules.items() if n.endswith("cortexm_bringup.co
   PMSAv8 `RBAR`/`RLAR` stores are decoded with the PMSAv7 layout; the report
   marks that layout as assumed. Set the profile for such images.
 - Register programming is decoded only from stores whose address Binary
-  Ninja resolves to a constant, one function at a time, along straight paths.
-  Regions programmed through helper functions with arguments, loops, tables
-  or branches between the writes are reported as unresolved, as is any value
-  that is not a constant. Reading the MLIL of every function takes time on
+  Ninja resolves to a constant, one function at a time. Regions programmed
+  through helper functions with arguments, loops, tables or branches between
+  the writes are reported as unresolved, as is any value that is not a
+  constant. Reading the MLIL of every function takes time on
   large images (the progress shows it; Cancel works).
 - Bit-band accesses are annotated for the ARMv7-M profile only, from
   constant addresses in the MLIL; some ARMv7-M cores (the Cortex-M7) have no
