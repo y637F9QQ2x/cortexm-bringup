@@ -7,8 +7,8 @@ what it found. Open the image as a Mapped view with the platform `thumb2` (or
 vector tables, checks the load address against them, creates and names the
 handlers, adds the SRAM below the initial stack pointer, maps and types the
 core registers and labels TrustZone-M secure gateway veneers. After Binary
-Ninja has analyzed the new functions, it decodes how the code programs VTOR,
-the MPU and the SAU.
+Ninja has analyzed the new functions, the plugin decodes how the code
+programs VTOR, the MPU and the SAU.
 
 All commands are in the `Plugins > Cortex-M Bring-up` menu; the settings are
 under `Settings > Cortex-M Bring-up` (keys `cortexm_bringup.*`); log messages
@@ -103,13 +103,13 @@ without an SVD: `NVIC`, `SCB`, `SysTick`, `SCnSCB`, `MPU` (PMSAv7 or PMSAv8
 layout), `SAU`, `CoreDebug`, `STIR`, `FPU`, `CacheMaint`, `DWT`, `ITM` and
 `FPB`, as each profile implements them, plus the `<BLOCK>_NS` non-secure
 alias at 0xE002E000 on ARMv8-M. The register memory is writable and
-non-executable, with read/write data sections, so Binary Ninja does not fold
-register reads into constants. A register page that an existing segment
-overlaps is skipped. A block that no segment touches gets a segment of its
-own size, and a block that an existing segment covers only in part stays
-untyped. A block whose addresses already carry another symbol or another
-user type (for example from the built-in SVD import) is skipped and listed
-in the report.
+non-executable, with read/write data sections, so Binary Ninja keeps
+register reads as loads instead of folding them into constants. A register
+page that an existing segment overlaps is skipped. A block that no segment
+touches gets a segment of its own size, and a block that an existing segment
+covers only in part stays untyped. A block whose addresses already carry
+another symbol or another user type (for example from the built-in SVD
+import) is skipped and listed in the report.
 
 ### TrustZone-M veneers
 
